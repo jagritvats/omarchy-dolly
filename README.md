@@ -206,10 +206,11 @@ zooms**). Pick **Screen** for the whole monitor.
 - Aspect: 16:9, 9:16, 1:1 (editor and export) and 4:5 (`dolly export --aspect 4:5`).
   Vertical and square exports follow the action. There is no crop of the recorded
   area after recording; use **Region** to record part of the screen.
-- MP4 exports offer 24, 25, 30, 50, and 60 fps (default 60). GIFs offer
+- MP4 exports offer 24, 25, 30, 50, 60, 90, and 120 fps (default 60). GIFs offer
   10, 15, 20, and 25 fps (default 15). Choose a rate in the editor, set the defaults
-  in Settings › Export, or use `dolly export --fps 30`. Draft MP4s use at most
-  30 fps. Platform share presets have their own rates.
+  in Settings › Export, or use `dolly export --fps 30`. The renderer reuses source
+  frames at higher rates while sampling camera motion and effects at the export
+  rate. Draft MP4s use at most 30 fps. Platform share presets have their own rates.
 
 Recordings go to Omarchy's screen-recording folder (`$OMARCHY_SCREENRECORD_DIR`,
 else your Videos folder) under `Dolly/`, unless you pick a folder in Settings ›

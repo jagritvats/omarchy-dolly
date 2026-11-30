@@ -144,14 +144,15 @@ def test_export_mp4_is_cfr_h264(proj):
     assert int(n) == int(round(DUR * 30))
 
 
-def test_worker_export_keeps_selected_frame_rate(proj):
+@pytest.mark.parametrize("frame_rate", [24, 90, 120])
+def test_worker_export_keeps_selected_frame_rate(proj, frame_rate):
     stats = {}
-    out = export(proj, proj / "exports" / "workers-24.mp4", "mp4", "fast",
-                 t_range=(0.0, 3.15), workers=2, frame_rate=24, stats=stats,
+    out = export(proj, proj / "exports" / f"workers-{frame_rate}.mp4", "mp4", "fast",
+                 t_range=(0.0, 3.15), workers=2, frame_rate=frame_rate, stats=stats,
                  style_over={"output": {"width": 320, "height": 180}})
     assert stats["workers"] == 2
     video = next(s for s in probe(out)["streams"] if s["codec_type"] == "video")
-    assert video["r_frame_rate"] == video["avg_frame_rate"] == "24/1"
+    assert video["r_frame_rate"] == video["avg_frame_rate"] == f"{frame_rate}/1"
 
 
 def test_export_trim_and_gif(proj):
