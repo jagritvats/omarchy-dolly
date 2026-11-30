@@ -316,7 +316,9 @@ def test_export_frame_rate_defaults_and_overrides(home):
         video = next(s for s in probe(out)["streams"] if s["codec_type"] == "video")
         assert video["r_frame_rate"] == video["avg_frame_rate"] == f"{expected}/1"
 
-    assert C.export_frame_rates()["mp4"]["selected"] == 60
+    rates = C.export_frame_rates()["mp4"]
+    assert rates["selected"] == 60
+    assert {90, 120} <= set(rates["options"])
     check("default.mp4", 60)
     C.set_many({"export.fps": "25", "export.gif_fps": "20"})
     assert C.export_frame_rates()["mp4"]["selected"] == 25

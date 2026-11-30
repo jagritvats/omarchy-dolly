@@ -83,7 +83,7 @@ SCHEMA: list[dict] = [
     {"key": "privacy.solid_windows", "type": "enum", "default": "auto", "options": ["auto", "on", "off"]},
     # ---- Export
     {"key": "export.format", "type": "enum", "default": "mp4", "options": ["mp4", "gif"]},
-    {"key": "export.fps", "type": "enum", "default": "60", "options": ["24", "25", "30", "50", "60"]},
+    {"key": "export.fps", "type": "enum", "default": "60", "options": ["24", "25", "30", "50", "60", "90", "120"]},
     {"key": "export.gif_fps", "type": "enum", "default": "15", "options": ["10", "15", "20", "25"]},
     {"key": "export.quality", "type": "enum", "default": "high", "options": ["draft", "fast", "high", "best"]},
     {"key": "export.size_cap_mb", "type": "int", "default": 0, "min": 0, "max": 4000},
