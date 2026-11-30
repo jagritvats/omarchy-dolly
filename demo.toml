@@ -1,0 +1,35 @@
+title = "Dolly export FPS and zoom glide"
+record = "window:term"
+quality = "fast"
+aspect = ["16:9", "9:16"]
+max_seconds = 20
+speed = 35
+
+[[setup]]
+open = "foot --app-id=dolly-fix-demo --title=Dolly-Fix-Demo -o main.font=monospace:size=20 /bin/bash --noprofile --norc"
+as = "term"
+
+[[step]]
+type = "dolly export --help | rg -A1 '^  --fps'"
+enter = true
+
+[[step]]
+wait = "quiet"
+timeout = 2
+
+[[step]]
+click = "22%,18%"
+in = "term"
+
+[[step]]
+wait = 3
+
+[[step]]
+click = "26%,18%"
+in = "term"
+
+[[step]]
+wait = 2
+
+[[cleanup]]
+close = "term"

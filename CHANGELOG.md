@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.9.1 (2026-11-30)
+
+- Choose 24, 25, 30, 50, 60, 90, or 120 fps for MP4 exports in the editor,
+  Settings, or with `dolly export --fps`. The MP4 default is 60 fps. GIFs have
+  their own frame rate setting. Parallel MP4 renders keep constant frame timing
+  across worker boundaries.
+- Opening a finished recording from its notification reuses the editor and its
+  preview. Play waits for decoded video, and Dolly rebuilds broken preview files.
+- Portrait and square crops hold their zoom between nearby actions when Glide is
+  on. Broad terminal repaints leave the command line in frame, and hard camera
+  cuts switch immediately without blending across the cut.
+
 ## 0.9.0 (2026-11-22)
 
 Cut by transcript, cut pauses, and a plain single-command install. Checked with the test
