@@ -233,3 +233,44 @@ def test_the_editor_does_not_wait_for_its_preview(raw_take, tmp_path):
     assert ed.plan_payload()["preview"] == "ready" and ed.project_payload()["preview"] == "ready"
     ed.start_preview()                           # already there and newer than the recording: nothing to do
     assert ed.preview_pending() is False
+
+
+def test_reopening_the_recording_does_not_encode_its_preview_twice(raw_take, tmp_path, monkeypatch):
+    from dolly.editor import server
+
+    pdir = copy_of(raw_take, tmp_path / "take")
+    started, finish = threading.Event(), threading.Event()
+    writes = []
+
+    def ensure_preview(path):
+        writes.append(path)
+        started.set()
+        finish.wait(5)
+
+    monkeypatch.setattr(server, "ensure_preview", ensure_preview)
+    ed = server.Editor(pdir)
+    ed.start_preview()
+    assert started.wait(5)
+    try:
+        assert ed.navigate("edit", pdir)["project"] == pdir.name
+        ed.start_preview()
+        assert ed.preview_pending()
+        assert writes == [pdir]
+    finally:
+        finish.set()
+
+
+def test_start_preview_rebuilds_a_malformed_cached_proxy(raw_take, tmp_path):
+    from dolly.editor import server
+    from dolly.ff import probe
+
+    pdir = copy_of(raw_take, tmp_path / "take")
+    preview = pdir / "preview.mp4"
+    preview.write_bytes(b"incomplete video from an earlier launch")
+    ed = server.Editor(pdir)
+    ed.start_preview()
+    deadline = time.monotonic() + 10
+    while ed.preview_pending() and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert not ed.preview_pending()
+    assert probe(preview)["streams"][0]["codec_type"] == "video"

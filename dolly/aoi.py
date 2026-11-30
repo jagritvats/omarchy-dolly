@@ -644,6 +644,7 @@ def build_aoi(tl: Timeline, act: Activity | None, cfg: AOIConfig | None = None) 
                 else:
                     hit["rect"] = _union([hit["rect"], br])     # still fading in
         typing = recent(keys, t, cfg.typing_window)
+        terminal_typing = typing and win is not None and str(win.get("class", "")).lower() in terms
         pointer = recent(pmoves, t, cfg.pointer_window) or recent(clicks, t, cfg.pointer_window)
         layout = recent(layout_t, t, cfg.layout_window) or recent(open_t, t, cfg.open_window)
         # notification toasts (layers without keyboard focus) are never the subject
@@ -652,6 +653,7 @@ def build_aoi(tl: Timeline, act: Activity | None, cfg: AOIConfig | None = None) 
         span = cfg.typing_lookback if typing else 0.6
         lo = bisect_left(act.t, t - span)
         kept, freshest, fresh_h, big = [], None, 0.0, False
+        term_ink = None
         now_area, now_rows, now_y0, now_y1 = 0.0, 0, float("inf"), float("-inf")
         for j in range(lo, i + 1):
             for (x0, y0, x1, y1, a) in act.blobs[j]:
@@ -677,6 +679,8 @@ def build_aoi(tl: Timeline, act: Activity | None, cfg: AOIConfig | None = None) 
                         now_rows += 1
                         now_y0, now_y1 = min(now_y0, y0), max(now_y1, y1)
                 kept.append((x0, y0, x1, y1))
+                if terminal_typing and in_win and j >= i - 2 and y1 - y0 <= 4 * line_h:
+                    term_ink = ((bx, by), y1 - y0)
                 if j == i or freshest is None:
                     if j >= i - 2:
                         freshest, fresh_h = ((x0 + x1) / 2, (y0 + y1) / 2), y1 - y0
@@ -692,10 +696,17 @@ def build_aoi(tl: Timeline, act: Activity | None, cfg: AOIConfig | None = None) 
         if (big or t < scroll_until) and wrect is not None:
             rects.append(wrect); kinds.append("scroll"); foci.append(freshest)
         elif typing and kept:
+            if term_ink is not None:
+                # Recent glyphs still identify the command while a large repaint lingers
+                # in the lookback. Keep single-line changes at any width.
+                text = [r for r in kept if r[2] - r[0] <= 0.5 * W or r[3] - r[1] <= 4 * line_h]
+                if len(text) < len(kept):
+                    kept = text
+                    freshest, fresh_h = term_ink
             u = _union(kept)
             m = cfg.margin_lines * line_h
             x0 = u[0] - m
-            if win is not None and wrect is not None and str(win.get("class", "")).lower() in terms:
+            if terminal_typing and wrect is not None:
                 x0 = wrect[0]      # a command line reads from the prompt, not from the last few glyphs
             tr = _clip((x0, u[1] - m, u[2] + m, u[3] + m), W, H)
             kb = [l["rect"] for l in _open_layers(tl, t) if l.get("keyboard") and l.get("rect")]

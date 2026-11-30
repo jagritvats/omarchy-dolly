@@ -470,6 +470,9 @@ class Compositor:
                 tl, segments, self.lay.geom, self.fps, t_start, t_end, zcfg, cursor_sigma=sigma, aoi=self.aoi,
                 base=(lambda t: self.window_rect(t + 0.4)) if self.window_target else None)
             self.n = len(self.path.z)
+        path = self.crop if self.reframe else self.path
+        self._camera_cuts = frozenset(path.cuts or ())
+        self._camera_cut_frames = sorted(self._camera_cuts)
         self._bg = None                      # the canvas, drawn when the first frame asks for it:
         self.bg_plain = None                 # the editor makes a Compositor for its camera path alone
         baked = bool(tl.capture.get("cursor_baked", False))
@@ -600,10 +603,10 @@ class Compositor:
         return "ibeam" if str(w.get("class", "")).lower() in terms else "arrow"
 
     # ------------------------------------------------------------ mapping
-    def _s(self, arr, ts):
-        x = (ts - self.t_start) * self.fps
+    @staticmethod
+    def _s(arr, x):
         i0 = int(math.floor(x))
-        if i0 <= 0:
+        if i0 < 0:
             return float(arr[0])
         if i0 >= len(arr) - 1:
             return float(arr[-1])
@@ -612,16 +615,20 @@ class Compositor:
 
     def affine_at(self, ts: float):
         """(z, k, vx0, vy0): output = (video - v0) * k."""
+        f = (ts - self.t_start) * self.fps
+        i = math.floor(f + CAMERA_FRAME_EPSILON)
+        if f < i or i + 1 in self._camera_cuts:
+            f = i                # hold the old framing until the cut
         if self.reframe:
             c = self.crop
-            cw, ch = self._s(c.cw, ts), self._s(c.ch, ts)
-            cx, cy = self._s(c.cx, ts), self._s(c.cy, ts)
+            cw, ch = self._s(c.cw, f), self._s(c.ch, f)
+            cx, cy = self._s(c.cx, f), self._s(c.cy, f)
             k = (self.card[2] - self.card[0]) / cw
             vx0 = cx - cw / 2 - self.card[0] / k
             vy0 = cy - ch / 2 - self.card[1] / k
             return self.base_w / cw, k, vx0, vy0
         g, OW = self.lay.geom, self.lay.OW
-        z, cx, cy = self._s(self.path.z, ts), self._s(self.path.cx, ts), self._s(self.path.cy, ts)
+        z, cx, cy = self._s(self.path.z, f), self._s(self.path.cx, f), self._s(self.path.cy, f)
         k = OW * z / g.CW
         return z, k, cx - g.CW / (2 * z), cy - g.CH / (2 * z)
 
@@ -630,7 +637,8 @@ class Compositor:
 
     def cursor_at(self, ts):
         p = self.crop if self.reframe else self.path
-        return self._s(p.cur_x, ts), self._s(p.cur_y, ts)
+        f = (ts - self.t_start) * self.fps
+        return self._s(p.cur_x, f), self._s(p.cur_y, f)
 
     # ------------------------------------------------------------ compose
     def compose(self, i: int, frame, webcam=None):
@@ -791,12 +799,19 @@ class Compositor:
             self._place(c, frame, k, vx0, vy0)
         return out
 
+    def _shutter_start(self, ts: float) -> float:
+        start = max(self.t_start, ts - CAMERA_SHUTTER / self.fps)
+        frame = (ts - self.t_start) * self.fps
+        i = bisect.bisect_right(self._camera_cut_frames, frame + CAMERA_FRAME_EPSILON)
+        if i:
+            start = max(start, self.t_start + self._camera_cut_frames[i - 1] / self.fps)
+        return min(ts, start)
+
     def camera_motion(self, ts: float) -> float:
         """Output pixels the recording moves during the shutter before ts (corners of the
         screen, the most any point of it moves): 0 while the camera is still."""
-        dt = CAMERA_SHUTTER / self.fps
         _, k1, ax, ay = self.affine_at(ts)
-        _, k0, bx, by = self.affine_at(max(self.t_start, ts - dt))
+        _, k0, bx, by = self.affine_at(self._shutter_start(ts))
         W, H = self.tl.w, self.tl.h
         return max(math.hypot((x - ax) * k1 - (x - bx) * k0, (y - ay) * k1 - (y - by) * k0)
                    for x, y in ((0, 0), (W, 0), (0, H), (W, H)))
@@ -809,8 +824,8 @@ class Compositor:
         if moved < CAMERA_BLUR_FROM:
             return self._base(frame, ts)
         n = int(min(CAMERA_BLUR_SAMPLES, 2 + moved // 6))
-        dt = CAMERA_SHUTTER / self.fps
-        subs = [self._base(frame, max(self.t_start, ts - dt * (1 - i / (n - 1)))) for i in range(n)]
+        start = self._shutter_start(ts)
+        subs = [self._base(frame, ts - (ts - start) * (1 - i / (n - 1))) for i in range(n)]
         self.blurred += 1
         return gfx.average(subs)
 
@@ -1120,6 +1135,7 @@ class Compositor:
 
 
 CAMERA_SHUTTER = 0.5        # camera motion blur: the shutter is open this fraction of a frame
+CAMERA_FRAME_EPSILON = 1e-9 # round-off at an exact frame boundary
 CAMERA_BLUR_FROM = 3.0      # ... once the recording moves this many output px in that time
 CAMERA_BLUR_SAMPLES = 5     # at most this many sub-frames (2 + one per 6 px moved)
 
@@ -1298,25 +1314,37 @@ def export(project_dir: str | Path, out_path: str | Path | None = None, fmt: str
            quality: str | None = None, progress=None, t_range=None, style_over: dict | None = None,
            frames_dir: str | Path | None = None, frame_every: int = 0, aspect: str | None = None,
            notify: bool = False, workers: int | None = None, stats: dict | None = None,
-           settings: bool = True, _chunk: dict | None = None) -> Path:
+           settings: bool = True, _chunk: dict | None = None, frame_rate: int | None = None) -> Path:
     """Render a project. Main frames are split into contiguous chunks rendered by
     forked worker processes (each with its own decoder and x264 encoder), then
     joined with the concat demuxer (no re-encode) and muxed with the audio.
     quality="draft" renders a fast half-size 30 fps preview.
 
     settings=True applies Settings > Export/Privacy/Storage around the render:
-    secret blur (OCR once per project), size cap, an extra vertical copy, and
+    frame rate, secret blur (OCR once per project), size cap, an extra vertical copy, and
     "keep raw files" off (raw video to the trash after a successful export)."""
     proj = projmod.Project(project_dir)
     if settings and quality != "draft" and _chunk is None:
         _auto_scrub(proj)
+    base_style = proj.load()["style"]
+    if settings:
+        from .config import export_rate_overrides
+        style_over = projmod.deep_merge(export_rate_overrides(), style_over)
+    output_style = projmod.deep_merge(base_style["output"], (style_over or {}).get("output"))
+    fmt = fmt or output_style.get("format", "mp4")
+    if fmt == "gif" and frame_rate is None:
+        frame_rate = (style_over or {}).get("gif", {}).get("fps")
+    if frame_rate is not None:
+        rate_overrides = {"output": {"fps": frame_rate}}
+        if fmt == "gif":
+            rate_overrides["gif"] = {"fps": frame_rate}
+        style_over = projmod.deep_merge(style_over or {}, rate_overrides)
     job_spec = {"project_dir": str(project_dir), "fmt": fmt, "quality": quality, "t_range": t_range,
                 "style_over": style_over, "aspect": aspect,
                 "frames_dir": str(frames_dir) if frames_dir else None, "frame_every": frame_every}
-    quality = quality or (style_over or {}).get("output", {}).get("quality") or \
-        proj.load()["style"].get("output", {}).get("quality") or "high"
+    quality = quality or output_style.get("quality") or "high"
     if quality == "draft":
-        base_style = projmod.deep_merge(proj.load()["style"], style_over)
+        base_style = projmod.deep_merge(base_style, style_over)
         dw, dh = output_size(base_style, aspect or base_style["output"].get("aspect", "16:9"))
         sc = min(1.0, 960 / max(dw, dh))
         style_over = projmod.deep_merge(style_over or {}, {"output": {
@@ -1329,7 +1357,6 @@ def export(project_dir: str | Path, out_path: str | Path | None = None, fmt: str
     aoi = load_aoi(proj.dir, tl, zcfg)
     segs = resolve_segments(tl, data, zcfg, aoi)
     fps = float(style["output"].get("fps", 60))
-    fmt = fmt or style["output"].get("format", "mp4")
     t0, t1, tm = plan["t0"], plan["t1"], plan["timemap"]
     cues = []
     if style.get("captions", {}).get("enabled", False):
@@ -1436,7 +1463,7 @@ def export(project_dir: str | Path, out_path: str | Path | None = None, fmt: str
         return comp.compose_at(ts, f) if f is not None else None
 
     title = style.get("title", {})
-    parts: list[Path] = []
+    parts: list[tuple[Path, int]] = []
     inline = True
     nw = workers or default_workers(n_main, fps)
     nw = max(1, min(nw, max(1, n_main // max(1, int(fps)))))
@@ -1454,7 +1481,7 @@ def export(project_dir: str | Path, out_path: str | Path | None = None, fmt: str
                 counter.value += 1
             enc.stdin.close()
             enc.wait()
-            parts.append(p_in)
+            parts.append((p_in, n_intro))
         bounds = chunk_bounds([comp.work_at(tm.to_source(i / fps)) for i in range(n_main)], nw)
         chunks = [(bounds[k], bounds[k + 1], work / f"c-{k:03d}.mp4") for k in range(nw) if bounds[k + 1] > bounds[k]]
         inline = len(chunks) <= 1
@@ -1510,7 +1537,7 @@ def export(project_dir: str | Path, out_path: str | Path | None = None, fmt: str
                     tail = err.read_text()[-400:] if err.exists() else ""
                     raise RuntimeError(f"render worker failed (exit {bad[0].returncode}): {tail} "
                                        "(try DOLLY_WORKERS=1, see `dolly doctor`)")
-        parts += [f for (_, _, f) in chunks]
+        parts += [(f, b - a) for (a, b, f) in chunks]
         if n_outro:
             p_out = work / "c-outro.mp4"
             enc = subprocess.Popen(_encoder_cmd(ff, lay.OW, lay.OH, fps, quality, p_out, gop), stdin=subprocess.PIPE)
@@ -1525,10 +1552,19 @@ def export(project_dir: str | Path, out_path: str | Path | None = None, fmt: str
                 counter.value += 1
             enc.stdin.close()
             enc.wait()
-            parts.append(p_out)
+            parts.append((p_out, n_outro))
         # join (no re-encode) + audio
         lst = work / "parts.txt"
-        lst.write_text("".join(f"file '{p.name}'\n" for p in parts))
+        # MP4 container durations are rounded to milliseconds. Use the known frame
+        # counts so concat puts each part on the same CFR grid as the encoder.
+        concat = []
+        frame_end = us_end = 0
+        for part, count in parts:
+            frame_end += count
+            next_us = round(frame_end * 1_000_000 / fps)
+            concat.append(f"file '{part.name}'\nduration {next_us - us_end}us\n")
+            us_end = next_us
+        lst.write_text("".join(concat))
         cmd = [ff, "-v", "error", "-y", "-f", "concat", "-safe", "0", "-i", str(lst)]
         if has_audio and tracks:
             from .audio import mix_filter
@@ -1578,7 +1614,8 @@ def export(project_dir: str | Path, out_path: str | Path | None = None, fmt: str
                         str(out_path)], check=True)
         mp4_path.unlink(missing_ok=True)
     if settings and quality != "draft" and t_range is None and frames_dir is None:
-        out_path = _post_export(proj, out_path, fmt, comp.aspect, quality, progress, style_over, notify)
+        out_path = _post_export(proj, out_path, fmt, comp.aspect, quality, progress, style_over, notify,
+                                gfps if fmt == "gif" else fps)
     if notify:
         try:
             from .share import notify_export
@@ -1606,7 +1643,7 @@ def _auto_scrub(proj):
         print(f"secret blur skipped: {e}", file=sys.stderr)
 
 
-def _post_export(proj, out_path: Path, fmt, aspect, quality, progress, style_over, notify) -> Path:
+def _post_export(proj, out_path: Path, fmt, aspect, quality, progress, style_over, notify, frame_rate=15) -> Path:
     from . import config as cfgmod
     try:
         ex = cfgmod.export_defaults()
@@ -1620,7 +1657,7 @@ def _post_export(proj, out_path: Path, fmt, aspect, quality, progress, style_ove
         capped = out_path.with_name(out_path.stem + f"-{cap}MB" + out_path.suffix)
         info = enc.media_info(out_path)
         if fmt == "gif":
-            enc.gif_under_cap(out_path, capped, cap * (1 << 20), int(info.get("w") or 800), 15, log=lambda *a: None)
+            enc.gif_under_cap(out_path, capped, cap * (1 << 20), int(info.get("w") or 800), frame_rate, log=lambda *a: None)
         else:
             enc.target_size_mp4(out_path, capped, cap * (1 << 20), int(info["w"]), int(info["h"]),
                                 float(info.get("fps") or 30), log=lambda *a: None)

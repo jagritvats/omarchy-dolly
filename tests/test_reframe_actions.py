@@ -11,9 +11,9 @@ from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from dolly import reframe  # noqa: E402
-from dolly.aoi import AOITrack  # noqa: E402
+from dolly.aoi import AOITrack, Activity, build_aoi  # noqa: E402
 from dolly.events import Timeline  # noqa: E402
-from dolly.zoom import Segment, ZoomConfig  # noqa: E402
+from dolly.zoom import Segment, ZoomConfig, build_segments  # noqa: E402
 
 W, H, FPS, ASPECT = 1920, 1080, 30, 950 / 1790
 STRIP = H * ASPECT
@@ -101,6 +101,64 @@ class TestReframeActions(unittest.TestCase):
         # The wide repaint at the start of the shot must not letterbox the typed line.
         self.assertLessEqual(max(widths), STRIP * 1.02)
         self.assertTrue(all(math.isfinite(x) for x in p.cx + p.cw))
+
+    def test_wide_terminal_repaint_keeps_the_crop_on_the_typed_line(self):
+        win = {"address": "0x1", "class": "foot", "rect": [800, 32, 1120, 1048]}
+        events = [{"type": "clients", "t": .01, "focus": "0x1", "windows": [win]}]
+        events += [{"type": "key", "key": "char", "t": 2 + i / 10} for i in range(41)]
+        tl = scene(events, duration=10, terminal=True)
+        times = [i / 10 for i in range(100)]
+        shots = [Segment(1.25, 7.3, 2, reason="typing")]
+
+        def record(repaint=False, long_line=False):
+            blobs = [[] for _ in times]
+            for i in range(20, 61):
+                blobs[i].append((1090, 675, 1110, 689, .00015))
+                if long_line and i >= 40:
+                    blobs[i] = [(820, 675, 1790, 689, .008)]
+                if repaint and 40 <= i < 44:
+                    blobs[i].append((805, 550, 1910, 770, .07))
+            activity = Activity(times, [sum(b[4] for b in row) for row in blobs], blobs, W, H)
+            track = build_aoi(tl, activity)
+            return track, path(tl, track, shots)
+
+        steady, clean = record()
+        repainted, adjusted = record(repaint=True)
+        self.assertEqual(repainted.at(4.2), steady.at(4.2))
+        self.assertEqual(adjusted, clean)
+
+        long, wide = record(long_line=True)
+        rx0, _, rx1, _ = long.at(4.2)[0]
+        self.assertGreater(rx1 - rx0, W / 2)
+        _, wide_repainted = record(repaint=True, long_line=True)
+        self.assertEqual(wide_repainted, wide)
+        self.assertGreater(wide.cw[5 * FPS], clean.cw[5 * FPS])
+
+    def test_close_clicks_stay_zoomed_between_joined_shots(self):
+        tl = scene([
+            {"type": "move", "t": .5, "x": 450, "y": 500},
+            {"type": "click", "t": 1.5, "x": 450, "y": 500},
+            {"type": "move", "t": 5, "x": 485, "y": 500},
+            {"type": "click", "t": 6, "x": 485, "y": 500},
+        ], duration=10)
+        times = [i / 10 for i in range(100)]
+        foci = [(450 if t < 3.5 else 485, 500) for t in times]
+        rects = [(x - 110, y - 90, x + 110, y + 90) for x, y in foci]
+        aoi = AOITrack(times, rects, ["pointer"] * len(times), foci, [], 14)
+        shots = build_segments(tl, ZoomConfig(), aoi)
+        self.assertEqual(len(shots), 2)
+        self.assertGreater(shots[1].start - shots[0].end, 1)
+        for aspect in (ASPECT, 1.0):
+            with self.subTest(aspect=aspect):
+                def widths(glide):
+                    cfg = ZoomConfig(glide=glide)
+                    return reframe.reframe_path(tl, shots, aspect, FPS, 0, tl.duration, cfg, aoi=aoi).cw
+
+                strip = H * aspect
+                joined = widths(True)[3 * FPS:6 * FPS]
+                self.assertLess(max(joined), .8 * strip)
+                self.assertLess(max(joined) - min(joined), .01 * strip)
+                self.assertGreater(widths(False)[5 * FPS], .97 * strip)
 
     def test_trimmed_typing_uses_the_whole_shots_width_not_only_the_trim(self):
         tl, aoi, segs = typing_scene()

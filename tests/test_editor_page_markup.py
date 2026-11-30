@@ -9,6 +9,7 @@ event-handler attribute even if one did get in.
 Needs playwright and Chromium (skipped without them).
 """
 import json
+import os
 import shutil
 import sys
 import threading
@@ -30,7 +31,7 @@ BOOM = "<img src=x onerror=\"window.__ran=(window.__ran||0)+1\">"
 def browser():
     with pw.sync_playwright() as p:
         try:
-            b = p.chromium.launch(args=["--no-sandbox"])
+            b = p.chromium.launch(executable_path=os.environ.get("CHROME"), args=["--no-sandbox"])
         except Exception as e:                                  # no browser installed
             pytest.skip(f"Chromium not available: {str(e).splitlines()[0]}")
         yield b
@@ -128,3 +129,47 @@ def test_a_launch_address_opens_the_page_at_its_view(browser, hostile):
     pg2 = browser.new_page()
     r = pg2.goto(start)
     assert r.status == 403 and "already been used" in pg2.content() and ed.token not in pg2.content()
+
+
+def test_playback_advances_frames_after_the_preview_is_ready(browser, hostile, monkeypatch):
+    ed, base = hostile
+    pending = True
+    monkeypatch.setattr(ed, "preview_pending", lambda: pending)
+    pg, errors = open_page(browser, f"{base}/?t={ed.token}#edit")
+    assert pg.locator("#play").is_disabled()
+    assert pg.evaluate("vid.getAttribute('src')") is None
+
+    pending = False
+    play = pg.locator("#play")
+    pw.expect(play).to_be_enabled()
+    start, frames, first_frame = pg.evaluate("[vid.currentTime, vid.getVideoPlaybackQuality().totalVideoFrames, cv.toDataURL()]")
+    play.click()
+    for _ in range(60):
+        if pg.evaluate("vid.currentTime") > start + 0.3:
+            break
+        pg.wait_for_timeout(50)
+    assert pg.evaluate("vid.currentTime") > start + 0.3
+    assert pg.evaluate("vid.getVideoPlaybackQuality().totalVideoFrames") > frames
+    assert pg.evaluate("cv.toDataURL()") != first_frame
+    pg.click("#play")
+    assert pg.evaluate("vid.paused")
+    assert not errors
+
+
+
+def test_repeated_navigation_loads_the_editor_once(browser, hostile):
+    ed, base = hostile
+    pg = browser.new_page()
+    requests = []
+    pg.route("**/api/project?*", lambda route: requests.append(route))
+    pg.goto(f"{base}/?t={ed.token}#edit")
+    for _ in range(60):
+        if requests:
+            break
+        pg.wait_for_timeout(50)
+    assert len(requests) == 1
+    pg.evaluate("show('edit')")
+    pg.wait_for_timeout(100)
+    assert len(requests) == 1
+    requests[0].continue_()
+    pg.wait_for_selector("#zlane .it")

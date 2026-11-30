@@ -81,8 +81,9 @@ async def main(url, out: Path, do_export: bool, do_share: bool):
         await pg.click("#stylesave")
         await pg.wait_for_timeout(500)
         if do_export:
-            await pg.evaluate("""() => { for (const [g,v] of [['res','1280'],['efps','30'],['qual','fast']])
+            await pg.evaluate("""() => { for (const [g,v] of [['res','1280'],['qual','fast']])
                 document.querySelector(`#${g} .opt[data-v="${v}"]`).click() }""")
+            await pg.select_option("#efps", "30")
             await pg.click("#exportBtn")
             print("export:", await wait_job(pg, "#progtxt"))
         if do_share:

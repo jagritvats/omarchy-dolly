@@ -331,7 +331,7 @@ canvas#view.drawing{cursor:crosshair}
     <div class="grp" style="border:0"><div class="h">Plain export</div>
       <div class="seg2" id="fmt" style="margin-bottom:6px"><div class="opt on" data-v="mp4">MP4 · H.264</div><div class="opt" data-v="gif">GIF</div></div>
       <div class="seg3" id="res" style="margin-bottom:6px"><div class="opt" data-v="1280">720p</div><div class="opt on" data-v="1920">1080p</div><div class="opt" data-v="2560">1440p</div></div>
-      <div class="seg2" id="efps" style="margin-bottom:6px"><div class="opt on" data-v="60">60 fps</div><div class="opt" data-v="30">30 fps</div></div>
+      <div class="row"><label for="efps" style="width:auto">Frame rate</label><select id="efps" style="flex:1"></select></div>
       <div class="seg3" id="qual" style="margin-bottom:8px"><div class="opt" data-v="fast">Fast</div><div class="opt on" data-v="high">High</div><div class="opt" data-v="best">Best</div></div>
       <button id="exportBtn" style="width:100%;justify-content:center">Export current aspect</button>
       <div class="prog"><i id="progbar"></i></div>
@@ -341,7 +341,7 @@ canvas#view.drawing{cursor:crosshair}
 
   <div class="tl">
     <div class="ctrl">
-      <button id="play" title="Play/Pause (Space)">▶</button>
+      <button id="play" title="Play/Pause (Space)" disabled>▶</button>
       <span class="tc" id="tc">0:00.00</span><span class="small" id="dur"></span>
       <span class="sp"></span>
       <button id="addz">+ Zoom <span class="kbd">Z</span></button>
@@ -443,10 +443,11 @@ function buildBg(){
 }
 function sample(arr,i){ const i0=Math.max(0,Math.min(arr.length-1,Math.floor(i))), i1=Math.min(arr.length-1,i0+1), u=i-Math.floor(i); return arr[i0]+(arr[i1]-arr[i0])*u }
 function camAt(t){ // -> {k, vx0, vy0, z, clip:[x,y,w,h,r]}
-  const G=PATH.geom, fi=t*PATH.fps;
-  if(PATH.aspect){ const cw=sample(PATH.cw,fi), ch=sample(PATH.ch,fi), cx=sample(PATH.cx,fi), cy=sample(PATH.cy,fi), [x0,y0,x1,y1]=G.card, k=(x1-x0)/cw;
+  const G=PATH.geom, fi=t*PATH.fps, i=Math.floor(fi+1e-9);
+  const frame=fi<i||PATH.cuts?.includes(i+1)?i:fi;
+  if(PATH.aspect){ const cw=sample(PATH.cw,frame), ch=sample(PATH.ch,frame), cx=sample(PATH.cx,frame), cy=sample(PATH.cy,frame), [x0,y0,x1,y1]=G.card, k=(x1-x0)/cw;
     return {k, vx0:cx-cw/2-x0/k, vy0:cy-ch/2-y0/k, z:1, clip:[x0,y0,x1-x0,y1-y0,G.card_r], cur:[sample(PATH.cur_x,fi),sample(PATH.cur_y,fi)]} }
-  const z=sample(PATH.z,fi), cx=sample(PATH.cx,fi), cy=sample(PATH.cy,fi), k=G.OW*z/G.CW, vx0=cx-G.CW/(2*z), vy0=cy-G.CH/(2*z);
+  const z=sample(PATH.z,frame), cx=sample(PATH.cx,frame), cy=sample(PATH.cy,frame), k=G.OW*z/G.CW, vx0=cx-G.CW/(2*z), vy0=cy-G.CH/(2*z);
   return {k, vx0, vy0, z, clip:[-vx0*k,-vy0*k,G.W*k,G.H*k,G.radius_v*k], cur:[sample(PATH.cur_x,fi),sample(PATH.cur_y,fi)]} }
 function speedAt(t){ if(!S.style.speed.enabled) return 1; for(const s of S.speed) if(s.start<=t&&t<s.end) return s.speed; return 1 }
 function render(){
@@ -602,11 +603,45 @@ cv.addEventListener('pointerup',e=>{ if(!drawingBox||drawingBox.x0===undefined) 
 cv.addEventListener('click',e=>{ if(!pickingFocus) return; pickingFocus=false; const [lane,s]=laneOf(sel); if(lane!=='zoom'||!PATH||PATH.aspect) return; const [ox,oy]=canvasXY(e);
   s.focus=toVideo(ox,oy); s.follow=false; s.source='manual'; commit(); drawTimeline(); toast('Focus point set') });
 
-// ------------------------------------------------------------ playback (speed segments play faster in preview)
+// ------------------------------------------------------------ playback
+const playButton=$('#play');
+let playbackFrame=0;
 function seek(t){ vid.currentTime=Math.max(0,Math.min(P.video.duration-0.01,t)); updatePH(); render() }
-function loop(){ if(!vid.paused){ const cx=cutAt(vid.currentTime); if(cx) vid.currentTime=Math.min(cx.end,S.trim[1]); if(vid.currentTime>=S.trim[1]){ vid.pause(); $('#play').textContent='▶' } const sp=speedAt(vid.currentTime); if(vid.playbackRate!==sp) vid.playbackRate=sp; updatePH(); render() } requestAnimationFrame(loop) }
-vid.addEventListener('seeked',render); vid.addEventListener('loadeddata',render);
-$('#play').onclick=()=>{ if(vid.paused){ if(vid.currentTime>=S.trim[1]-0.05||vid.currentTime<S.trim[0]) vid.currentTime=S.trim[0]; vid.play(); $('#play').textContent='❚❚' } else { vid.pause(); $('#play').textContent='▶' } };
+function syncPlayback(){
+  playButton.disabled=vid.readyState<HTMLMediaElement.HAVE_CURRENT_DATA||!!vid.error;
+  playButton.textContent=vid.paused?'▶':'❚❚';
+}
+function updatePlayback(){
+  playbackFrame=0;
+  if(vid.paused) return;
+  if(!vid.seeking){
+    let t=vid.currentTime;
+    const cut=cutAt(t);
+    if(cut){ t=Math.min(cut.end,S.trim[1]); vid.currentTime=t }
+    if(t>=S.trim[1]) vid.pause();
+    else {
+      const speed=speedAt(t);
+      if(vid.playbackRate!==speed) vid.playbackRate=speed;
+    }
+  }
+  if(!vid.paused) playbackFrame=requestAnimationFrame(updatePlayback);
+  updatePH();
+  render();
+}
+for(const event of ['play','pause','ended','emptied','loadeddata','canplay']) vid.addEventListener(event,syncPlayback);
+vid.addEventListener('play',()=>{ if(!playbackFrame) playbackFrame=requestAnimationFrame(updatePlayback) });
+for(const event of ['seeked','loadeddata','ended']) vid.addEventListener(event,()=>{ if(P){ updatePH(); render() } });
+vid.addEventListener('error',()=>{
+  syncPlayback();
+  if(P) toast('Could not load the recording preview.');
+});
+playButton.onclick=async()=>{
+  if(!vid.paused){ vid.pause(); return }
+  if(vid.currentTime>=S.trim[1]-0.05||vid.currentTime<S.trim[0]) seek(S.trim[0]);
+  try{ await vid.play() }
+  catch(e){ if(e.name!=='AbortError') toast('Could not play the recording preview.') }
+  finally{ syncPlayback() }
+};
 
 // ------------------------------------------------------------ controls
 function bindRange(id,get,set,fmt){ const el=$('#'+id), v=$('#'+id+'v'); el.oninput=()=>{ set(+el.value); v.textContent=fmt(+el.value); buildBg(); render(); scheduleRepath() }; el.onchange=()=>commit(); el._sync=()=>{ el.value=get(); v.textContent=fmt(get()) }; el._sync() }
@@ -646,8 +681,13 @@ const pick=id=>$('#'+id+' .opt.on').dataset.v;
 async function pollJob(bar,txt,onDone){ const s=await api('/api/export/status'); const pct=s.total?Math.round(100*s.done/s.total):0; bar.style.width=pct+'%';
   txt.textContent=s.running?`${s.label||'Rendering'} ${s.total?`${s.done}/${s.total}`:''} ${s.fps?`· ${s.fps.toFixed(1)} fps`:''}`:(s.error?'Failed: '+s.error:'Done'+(s.out?' · '+s.out:''));
   if(s.running) setTimeout(()=>pollJob(bar,txt,onDone),500); else onDone&&onDone(s) }
+const exportRateChoice={};
+function showExportRates(fmt){ const {options,selected}=P.export_fps[fmt], input=$('#efps');
+  const configured=SET?.values?.export?.[fmt==='gif'?'gif_fps':'fps']??selected;
+  input.replaceChildren(...options.map(fps=>new Option(fps+' fps',fps)));
+  input.value=exportRateChoice[fmt]??configured }
 async function doExport(){ $('#exportBtn').disabled=true; const fmt=pick('fmt');
-  const r=await api('/api/export',{format:fmt,width:+pick('res'),fps:fmt==='gif'?30:+pick('efps'),quality:pick('qual'),aspect,project:{segments:S.segments,style:S.style,trim:S.trim,speed:S.speed,privacy:S.privacy}});
+  const r=await api('/api/export',{format:fmt,width:+pick('res'),fps:+$('#efps').value,quality:pick('qual'),aspect,project:{segments:S.segments,style:S.style,trim:S.trim,speed:S.speed,privacy:S.privacy}});
   if(r.error){ toast(r.error); $('#exportBtn').disabled=false; return } pollJob($('#progbar'),$('#progtxt'),s=>{ $('#exportBtn').disabled=false; if(s.out) toast('Exported '+s.out+' · notification has Copy / Get link') }) }
 
 // ------------------------------------------------------------ share sheet
@@ -705,7 +745,13 @@ function planNote(){ let el=$('#planNote'); if(!el){ el=document.createElement('
   const zooms=!!(P&&P.analysis==='pending'), prev=!!(P&&P.preview==='pending');
   el.textContent=[prev?'preparing preview…':'', zooms?'planning zooms…':''].filter(Boolean).join(' · ');
   for(const id of ['#reauto','#speedDetect']){ const b=$(id); if(b) b.disabled=zooms } }
-function loadVideo(){ vid.src='/media/raw.mp4?t='+TOKEN; if(P.has_webcam&&P.camera_mode!=='live') camv.src='/media/webcam.mp4?t='+TOKEN; seek(Math.min(P.video.duration*0.1,2)) }
+function loadVideo(){
+  if(vid.hasAttribute('src')) return;
+  const t=vid.currentTime;
+  vid.src='/media/raw.mp4?t='+TOKEN;
+  if(P.has_webcam&&P.camera_mode!=='live') camv.src='/media/webcam.mp4?t='+TOKEN;
+  seek(t);
+}
 function waitForPlan(){ planNote(); clearInterval(planT); planT=setInterval(async()=>{ if(!P){ clearInterval(planT); return } if(planBusy) return; planBusy=true;
   try{ const r=await api('/api/plan'); if(!r||r.error) return;
     if(P.preview==='pending'&&r.preview==='ready'){ P.preview='ready'; loadVideo(); planNote() }
@@ -724,6 +770,8 @@ function capInfo(){ const n=(S.captions||[]).length, tr=P.transcriber;
 async function init(){
   if(P) return;
   P=await api('/api/project'); if(P.error){ P=null; show('library'); return } S={segments:P.segments,style:P.style,trim:P.trim,speed:P.speed||[],privacy:P.privacy||[],captions:P.captions||[],cuts:P.cuts||[]}; lastSnap=snapshot();
+  seek(Math.max(S.trim[0],Math.min(P.video.duration*0.1,2)));
+  if(P.preview!=='pending') loadVideo();
   if(P.analysis==='pending'||P.preview==='pending') waitForPlan();
   $('#pname').textContent=P.name; $('#pmeta').textContent=`${fmtT(P.video.duration)} · ${P.video.w}×${P.video.h} · ${P.capture.fps&&Math.abs(P.capture.fps-P.video.fps)>1?`${P.capture.fps} fps (file ${Math.round(P.video.fps)})`:`${Math.round(P.video.fps)} fps`} · ${P.capture.backend||''}${P.capture.click_source?' · clicks: '+P.capture.click_source:''}`;
   $('#dur').textContent='/ '+fmtT(P.video.duration); $('#themeName').textContent='Theme: '+P.theme.name;
@@ -748,7 +796,8 @@ async function init(){
   const ss=$('#stylesel'); const fillStyles=list=>{ ss.innerHTML='<option value="">Load a preset…</option>'+list.map(s=>`<option>${esc(s.name)}</option>`).join(''); ss._list=list }; fillStyles(P.styles||[]);
   ss.onchange=()=>{ const st=(ss._list||[]).find(s=>s.name===ss.value); if(!st) return; Object.assign(S.style,JSON.parse(JSON.stringify(st.style))); commit(); syncControls(); buildBg(); render(); toast('Style "'+st.name+'" applied') };
   $('#stylesave').onclick=async()=>{ const name=prompt('Save style as'); if(!name) return; const r=await api('/api/styles',{name,style:S.style}); fillStyles(r.styles); toast('Saved') };
-  ['fmt','res','efps','qual'].forEach(id=>optGroup(id));
+  ['res','qual'].forEach(id=>optGroup(id)); optGroup('fmt',showExportRates); showExportRates(pick('fmt'));
+  $('#efps').onchange=e=>{ exportRateChoice[pick('fmt')]=+e.target.value };
   $('#aspect').querySelectorAll('div').forEach(d=>d.onclick=()=>{ $('#aspect').querySelectorAll('div').forEach(x=>x.classList.remove('on')); d.classList.add('on'); aspect=d.dataset.v; repath() });
   $('#exportBtn').onclick=doExport; $('#exportTop').onclick=doExport; $('#shareTop').onclick=openShare; $('#shClose').onclick=()=>$('#share').classList.remove('open');
   $('#shExport').onclick=shareExport; $('#shCopy').onclick=async()=>{ const r=await api('/api/share/copy',{file:lastFile}); toast(r.error||'Copied as a file: paste with Ctrl+V'); drawHistory() };
@@ -771,7 +820,7 @@ async function init(){
   $('#transcribe').onclick=async()=>{ if(S.captions.length&&!confirm('Replace the captions on the timeline with a new transcription?')) return; $('#transcribe').disabled=true; await api('/api/captions',{}); pollJob({style:{}},{set textContent(v){ $('#capInfo').textContent=v }},async s=>{ $('#transcribe').disabled=false;
     if(s.result){ hist.push(snapshot()); fut=[]; S.captions=s.result.cues; S.style.captions.enabled=true; lastSnap=snapshot(); scheduleSave(); syncControls(); drawTimeline(); render(); capInfo(); toast(s.result.cues.length?`${s.result.cues.length} captions: check them on the timeline`:'No speech found') } else { capInfo(); toast(s.error||'failed') } }) };
   $('#privList').addEventListener('click',e=>{ const t=e.target; if(t.dataset.del){ sel=t.dataset.del; delSel() } else if(t.dataset.tog){ const b=S.privacy.find(x=>x.id===t.dataset.tog); b.enabled=b.enabled===false; commit(); drawTimeline(); render() } });
-  syncControls(); if(P.preview!=='pending'){ vid.src='/media/raw.mp4?t='+TOKEN; if(P.has_webcam&&P.camera_mode!=='live') camv.src='/media/webcam.mp4?t='+TOKEN } drawRuler(); drawTimeline(); await repath(); if(P.preview!=='pending') seek(Math.min(P.video.duration*0.1,2)); loop();
+  syncControls(); drawRuler(); drawTimeline(); await repath();
   new ResizeObserver(()=>{ drawRuler(); drawTimeline() }).observe(wrap) }
 // ------------------------------------------------------------ audio tracks + camera (editor)
 const camv=$('#camv');
@@ -817,10 +866,16 @@ function initAudioCam(){
   syncCam() }
 
 // ------------------------------------------------------------ app shell: Library · Editor · Settings
-let VIEW='library', APP=null;
+let VIEW='library', APP=null, editorInit=null;
 function show(v){ if(v==='edit'&&!APP.project){ v='library' } VIEW=v; for(const [id,name] of [['#libraryView','library'],['#settingsView','settings'],['.app','edit']]) $(id).classList.toggle('on',name===v);
   document.querySelectorAll('#nav .tab').forEach(t=>t.classList.toggle('on',t.dataset.v===v)); if(location.hash!=='#'+v) history.replaceState(null,'','#'+v);
-  if(v==='library') loadLibrary(); if(v==='settings') loadSettings(); if(v==='edit'&&!P) init().then(()=>{ if(APP.view==='share') openShare() }); }
+  if(v==='library') loadLibrary(); if(v==='settings') loadSettings();
+  if(v==='edit'&&!editorInit){
+    if(P) showExportRates(pick('fmt'));
+    else editorInit=init().then(()=>{ if(P&&VIEW==='edit'&&APP.view==='share') openShare() })
+      .catch(()=>toast('Could not open the recording.')).finally(()=>{ editorInit=null });
+  }
+}
 document.querySelectorAll('#nav .tab').forEach(t=>t.onclick=()=>{ if(!t.classList.contains('dis')) show(t.dataset.v) });
 
 // ---- Library
@@ -875,7 +930,7 @@ const SL={ // labels + help
  'zoom.stay_seconds':['Stay zoomed through pauses up to','Seconds between two actions; a longer pause, a far jump or a workspace switch zooms out'],
  'zoom.motion':['Camera motion','How fast the camera zooms and pans'], 'zoom.idle_speedup':['Speed up idle time','Long pauses play faster (editable)'],
  'privacy.auto':['Blur secret windows and notifications','Password managers, authentication prompts and notification toasts are blurred automatically; each blur can be removed in the editor'], 'privacy.secret_blur':['Blur secrets','OCR each recording once and blur tokens/keys (needs tesseract)'], 'privacy.dnd':['Do Not Disturb while recording','Restored afterwards'], 'privacy.solid_windows':['Solid windows','auto = only when Omarchy Glassy is on'],
- 'export.format':['Format',''], 'export.quality':['Quality',''], 'export.size_cap_mb':['Size cap (MB)','0 = no cap'], 'export.aspect':['Default aspect',''], 'export.also_vertical':['Also export a 9:16 copy',''],
+ 'export.format':['Format',''], 'export.fps':['MP4 frame rate','Frames per second for regular MP4 exports'], 'export.gif_fps':['GIF frame rate','Frames per second for regular GIF exports'], 'export.quality':['Quality',''], 'export.size_cap_mb':['Size cap (MB)','0 = no cap'], 'export.aspect':['Default aspect',''], 'export.also_vertical':['Also export a 9:16 copy',''],
  'sharing.default_target':['Default link target','From ~/.config/dolly/share.json'],
  'storage.folder':['Recordings folder','Empty = Omarchy screen-recording folder/Dolly (or ~/Videos/Dolly)'], 'storage.keep_raw':['Keep raw files after export','Off: raw capture to the trash after a successful export'], 'storage.cleanup_days':['Clean up raw files after (days)','Exported recordings only; 0 = never'] };
 const GT={capture:['Capture','How recordings start'],shortcuts:['Shortcuts','Hotkeys. Change the keys, or leave a field empty to switch one off'],audio:['Audio','Recorded as separate tracks, mixed at export'],camera:['Camera','A bubble of you on the recording; off by default'],look:['Look','How new recordings are framed'],zoom:['Auto-zoom','The camera that follows the action'],privacy:['Privacy',''],export:['Export',''],sharing:['Sharing','Nothing uploads unless you add a target'],storage:['Storage','']};

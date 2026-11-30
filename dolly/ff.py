@@ -15,6 +15,14 @@ QUALITY = {"draft": ("ultrafast", 26), "fast": ("veryfast", 21), "high": ("veryf
            "best": ("slow", 15), "master": ("veryfast", 13)}
 
 
+def parse_export_fps(value: int | str) -> int:
+    if isinstance(value, str) and value.isascii() and value.isdecimal():
+        value = int(value)
+    if type(value) is not int or value <= 0:
+        raise ValueError("export frame rate must be a positive whole number")
+    return value
+
+
 def ffmpeg_bin() -> str:
     exe = shutil.which("ffmpeg")
     if exe:
@@ -26,14 +34,14 @@ def ffmpeg_bin() -> str:
         raise RuntimeError("ffmpeg not found (package ffmpeg, which Omarchy ships)") from e
 
 
-def probe(path: Path) -> dict:
+def probe(path: Path, *, timeout: float = 60) -> dict:
     ffprobe = shutil.which("ffprobe") or ffmpeg_bin().replace("ffmpeg", "ffprobe")
     try:
         out = subprocess.run([ffprobe, "-v", "error", "-show_entries",
                               "stream=index,codec_type,width,height,r_frame_rate,avg_frame_rate,start_time:format=duration,start_time",
-                              "-of", "json", str(path)], capture_output=True, text=True, timeout=60)
+                              "-of", "json", str(path)], capture_output=True, text=True, timeout=timeout)
     except subprocess.TimeoutExpired:
-        raise RuntimeError(f"ffprobe did not answer within 60 s for {path.name}") from None
+        raise RuntimeError(f"ffprobe did not answer within {timeout:g} s for {path.name}") from None
     try:
         return json.loads(out.stdout or "{}")
     except ValueError:

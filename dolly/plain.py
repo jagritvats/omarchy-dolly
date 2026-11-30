@@ -95,7 +95,8 @@ def export(project_dir: str | Path, out_path: str | Path | None = None, gif: boo
     whose absence made this the export (the card then offers to install them)."""
     proj = projmod.Project(project_dir)
     data = proj.load()
-    style = data["style"]
+    from .config import export_rate_overrides
+    style = projmod.deep_merge(data["style"], export_rate_overrides())
     tl = Timeline.load(proj.events)
     v = _video(proj.raw)
     w, h = v["w"] or int(tl.w), v["h"] or int(tl.h)
@@ -109,7 +110,9 @@ def export(project_dir: str | Path, out_path: str | Path | None = None, gif: boo
         raise RuntimeError("nothing to export: this recording has no video in its range")
     out_cfg = style.get("output", {})
     quality = quality or out_cfg.get("quality") or "high"
-    out_fps = float(fps or out_cfg.get("fps") or 60)
+    g = style.get("gif", {})
+    gfps = int(fps or g.get("fps", 15)) if gif else None
+    out_fps = float(gfps or fps or out_cfg.get("fps") or 60)
     if quality == "draft":                           # like the styled draft: small and 30 fps
         out_fps = min(out_fps, 30.0)
         width = width or (int(w * min(1.0, 960 / max(w, h))) if max(w, h) > 960 else None)
@@ -165,8 +168,7 @@ def export(project_dir: str | Path, out_path: str | Path | None = None, gif: boo
     try:
         _run(cmd, total, on_progress)
         if gif:
-            g = style.get("gif", {})
-            gw, gfps = min(w, int(g.get("width", 800))), int(g.get("fps", 15))
+            gw = min(w, int(g.get("width", 800)))
             # no timeout: a GIF encode of the whole export (time grows with its length)
             subprocess.run([ff, "-v", "error", "-y", "-i", str(part), "-vf",
                             f"fps={gfps},scale={gw}:-2:flags=lanczos,split[a][b];"
