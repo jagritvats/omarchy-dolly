@@ -178,6 +178,7 @@ def test_a_new_launch_code_needs_the_token(editor):
 
 def test_the_browser_is_never_started_with_the_token(home, monkeypatch):
     launched = []
+    monkeypatch.setattr(S, "WINDOW_START_GRACE", 0)
     monkeypatch.setattr(S, "launch", lambda url: launched.append(url))
     monkeypatch.setattr(S, "editor_windows", lambda: [])
     monkeypatch.delenv("DOLLY_EDITOR_NEW", raising=False)

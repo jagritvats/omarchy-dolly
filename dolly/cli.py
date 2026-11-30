@@ -475,6 +475,12 @@ def cmd_export(a):
         from . import headless
         a._json_inner, a.quiet = True, True
         return headless.export_json(lambda: cmd_export(a), a)
+    if a.fps is not None:
+        from .ff import parse_export_fps
+        try:
+            a.fps = parse_export_fps(a.fps)
+        except ValueError as e:
+            raise SystemExit(f"dolly: {e}") from None
     d = _dir_or_last(a.dir)
     from . import deps
     lacking = deps.python_missing()
@@ -501,10 +507,8 @@ def cmd_export(a):
     if a.width:
         over.setdefault("output", {})["width"] = a.width
         over["output"]["height"] = round(a.width * 9 / 16 / 2) * 2
-    if a.fps:
-        over.setdefault("output", {})["fps"] = a.fps
     out = export(d, a.output, "gif" if a.gif else None, a.quality, progress=cli_progress, style_over=over or None,
-                 aspect=a.aspect, notify=not a.quiet)
+                 aspect=a.aspect, notify=not a.quiet, frame_rate=a.fps)
     print(out)
     return out
 
@@ -719,7 +723,7 @@ def _main(argv=None):
     e.add_argument("--gif", action="store_true")
     e.add_argument("--quality", choices=["draft", "fast", "high", "best"])
     e.add_argument("--width", type=int, help="output width (16:9 height derived)")
-    e.add_argument("--fps", type=int)
+    e.add_argument("--fps", type=int, help="output frames per second (default from Settings)")
     e.add_argument("--aspect", choices=["16:9", "9:16", "1:1", "4:5"])
     e.add_argument("--plain", action="store_true",
                    help="the recording as it was captured, cut to the take: no zoom, cursor effects or background "

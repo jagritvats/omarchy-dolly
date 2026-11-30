@@ -40,6 +40,7 @@ and a window when there is none.
 """
 from __future__ import annotations
 
+import fcntl
 import hmac
 import json
 import mimetypes
@@ -49,9 +50,11 @@ import secrets
 import socket
 import struct
 import subprocess
+import tempfile
 import threading
 import time
 import webbrowser
+from functools import lru_cache
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
@@ -90,6 +93,7 @@ def peer_uid(client, server, table: str = "/proc/net/tcp") -> int | None:
 
 
 LAUNCH_CODE_SECONDS = 120.0
+WINDOW_START_GRACE = 8.0             # allow Chromium to map its app window and load the page
 
 
 class Job:
@@ -115,16 +119,18 @@ class Editor:
         self.token = secrets.token_urlsafe(16)
         self._codes: dict[str, float] = {}     # launch code -> when it stops working
         self._codes_lock = threading.Lock()
+        self._window_starting: dict[str, float] = {}
         self.job = Job()
         self.last_ping = time.time()
-        self.page_seen = 0.0             # last long-poll from the page: is a window showing us?
+        self.page_seen = 0.0             # last page load or navigation poll
         self.nav_seq = 0
         self.section = None                # a Settings group to scroll to (`dolly settings --section`)
         self.nav_cv = threading.Condition()
         self._plan_wait = False          # the page was given a take whose zoom plan is still coming
-        self._preview = None             # (folder, thread) while the preview proxy is being encoded
+        self._previews: dict[Path, threading.Thread] = {}
+        self._preview_lock = threading.Lock()
 
-    def launch_code(self) -> str:
+    def launch_code(self, window_mode: str | None = None) -> str | None:
         """A code for the address the browser is started with. It opens the editor once,
         within two minutes, and the browser is then sent on to the address with the token.
         The token itself would stay readable in the browser's command line for as long as
@@ -132,6 +138,11 @@ class Editor:
         code = secrets.token_urlsafe(16)
         now = time.time()
         with self._codes_lock:
+            if window_mode is not None:
+                clock = time.monotonic()
+                if self._window_starting.get(window_mode, 0) > clock:
+                    return None
+                self._window_starting[window_mode] = clock + WINDOW_START_GRACE
             for c in [c for c, end in self._codes.items() if end < now]:
                 del self._codes[c]
             self._codes[code] = now + LAUNCH_CODE_SECONDS
@@ -152,23 +163,23 @@ class Editor:
         window opens and shows the take's timeline at once; the page loads the video when
         /api/plan says the preview is ready. (It used to be encoded before the window opened:
         a wait that grew with the length of the take.)"""
-        if not self.proj:
+        proj = self.proj
+        if not proj:
             return
-        d = self.proj.dir
-        prev, raw = d / "preview.mp4", self.proj.raw
-        try:
-            if prev.exists() and prev.stat().st_mtime >= raw.stat().st_mtime:
-                self._preview = None
+        d = proj.dir
+        with self._preview_lock:
+            self._previews = {path: worker for path, worker in self._previews.items() if worker.is_alive()}
+            if d in self._previews or _current_preview(d, proj.raw):
                 return
-        except OSError:
-            return
-        th = threading.Thread(target=ensure_preview, args=(d,), daemon=True)
-        self._preview = (d, th)
-        th.start()
+            worker = threading.Thread(target=ensure_preview, args=(d,), daemon=True)
+            self._previews[d] = worker
+            worker.start()
 
     def preview_pending(self) -> bool:
-        p = self._preview
-        return bool(p and self.proj and p[0] == self.proj.dir and p[1].is_alive())
+        proj = self.proj
+        with self._preview_lock:
+            worker = self._previews.get(proj.dir) if proj else None
+            return worker is not None and worker.is_alive()
 
     def plan_pending(self) -> bool:
         """The open take's zoom plan is still being worked out (dolly.analysis). A job that
@@ -203,7 +214,7 @@ class Editor:
         page long-polls on)."""
         if view not in ("edit", "share", "library", "settings"):
             raise ValueError(f"unknown view {view}")
-        if pdir is not None:
+        if pdir is not None and (not self.proj or self.proj.dir != pdir.resolve()):
             self.open(pdir)
         self.view = "edit" if view == "share" else view
         if self.view == "edit" and not self.proj:
@@ -277,6 +288,7 @@ class Editor:
         return tl
 
     def project_payload(self) -> dict:
+        from ..config import export_frame_rates
         data = self.proj.load()
         tl = self.timeline(data["style"])
         zcfg = ZoomConfig.from_dict(data.get("zoom_config"))
@@ -295,6 +307,7 @@ class Editor:
             "preview": "pending" if self.preview_pending() else "ready",
             "name": self.proj.name, "dir": str(self.proj.dir),
             "video": {"w": tl.w, "h": tl.h, "fps": tl.fps, "duration": tl.duration},
+            "export_fps": export_frame_rates(),
             "capture": tl.capture,
             "clicks": [{"t": c["t"], "x": c["x"], "y": c["y"]} for c in tl.clicks],
             "keys": [{"t": k["t"], "key": k["key"], "mods": k["mods"]} for k in tl.keys],
@@ -510,6 +523,7 @@ class Editor:
         return apply_pause_cuts(self.proj.dir, self.timeline())
 
     def start_export(self, body: dict):
+        from ..ff import parse_export_fps
         if self.job.snapshot()["running"]:
             raise RuntimeError("an export is already running")
         fmt = body.get("format", "mp4")
@@ -518,8 +532,7 @@ class Editor:
             w = int(body["width"])
             over["output"]["width"] = w
             over["output"]["height"] = int(round(w * 9 / 16 / 2) * 2)
-        if body.get("fps"):
-            over["output"]["fps"] = int(body["fps"])
+        frame_rate = parse_export_fps(body["fps"]) if body.get("fps") is not None else None
         self.job.update(running=True, done=0, total=0, fps=0.0, out=None, error=None, started=time.time())
 
         def run():
@@ -528,7 +541,7 @@ class Editor:
                 analysis.ensure(self.proj.dir)       # never export a take whose zoom plan is not there yet
                 out = export(self.proj.dir, None, fmt, body.get("quality"),
                              progress=lambda i, n, el: self.job.update(done=i, total=n, fps=i / el if el else 0),
-                             style_over=over, aspect=body.get("aspect") or None, notify=True)
+                             style_over=over, aspect=body.get("aspect") or None, notify=True, frame_rate=frame_rate)
                 self.job.update(running=False, out=out.name)
             except Exception as e:  # pragma: no cover
                 self.job.update(running=False, error=str(e))
@@ -601,6 +614,7 @@ def make_handler(ed: Editor):
             self.wfile.write(body)
 
         def _page(self):
+            ed.page_seen = time.time()
             nonce = secrets.token_urlsafe(16)
             html = (STATIC / "index.html").read_text(encoding="utf-8").replace("<script>", f'<script nonce="{nonce}">')
             self._html(html.encode(), csp=PAGE_CSP.format(nonce=nonce))
@@ -777,8 +791,9 @@ def make_handler(ed: Editor):
                     cam = ensure_webcam_preview(ed.proj.dir)
                     return self._file(cam, "video/mp4") if cam else self.send_error(404)
                 if u.path == "/media/raw.mp4":
-                    prev = ed.proj.dir / "preview.mp4"
-                    return self._file(prev if prev.exists() else ed.proj.raw, "video/mp4")
+                    proj = ed.proj
+                    prev = _current_preview(proj.dir, proj.raw)
+                    return self._file(prev or proj.raw, "video/mp4")
                 if u.path.startswith("/media/wallpaper/"):
                     i = int(u.path.rsplit("/", 1)[1])
                     walls = projmod.wallpapers()
@@ -800,7 +815,9 @@ def make_handler(ed: Editor):
             ed.last_ping = time.time()
             try:
                 if u.path == "/api/launch-code":           # `dolly edit` reusing this editor: a new window
-                    return self._json({"code": ed.launch_code()})
+                    mode = self._body().get("window_mode")
+                    window_mode = mode if mode in ("custom", "software-video", "accelerated-video") else None
+                    return self._json({"code": ed.launch_code(window_mode)})
                 if u.path == "/api/images/upload":
                     from .. import images
                     n = int(self.headers.get("Content-Length", 0) or 0)
@@ -1027,16 +1044,41 @@ def ensure_webcam_preview(pdir: Path) -> Path | None:
     return prev if prev.exists() else None
 
 
+@lru_cache(maxsize=32)
+def _preview_has_video(path: Path, _inode: int, _mtime_ns: int, _size: int) -> bool:
+    """Check a cached proxy once per write, including previews left by older releases."""
+    from ..ff import probe
+
+    try:
+        return any(stream.get("codec_type") == "video" for stream in probe(path, timeout=2).get("streams", ()))
+    except (OSError, RuntimeError):
+        return False
+
+
+def _current_preview(pdir: Path, raw: Path) -> Path | None:
+    prev = pdir / "preview.mp4"
+    try:
+        info = prev.stat()
+        if info.st_size > 0 and info.st_mtime_ns >= raw.stat().st_mtime_ns:
+            if _preview_has_video(prev, info.st_ino, info.st_mtime_ns, info.st_size):
+                return prev
+    except OSError:
+        pass
+    return None
+
+
 def ensure_preview(pdir: Path):
     """Browsers can't always decode the raw capture (e.g. 4:4:4, huge res,
     VFR). Make a light, seekable, all-keyframe-ish preview proxy once."""
     from ..ff import ffmpeg_bin
     prev = pdir / "preview.mp4"
     raw = projmod.Project(pdir).raw
-    if prev.exists() and prev.stat().st_mtime >= raw.stat().st_mtime:
+    if _current_preview(pdir, raw):
         return
     scale = "scale='min(1920,iw)':-2"
-    part = pdir / f"preview.{os.getpid()}.part.mp4"       # renamed when complete: never half a preview
+    fd, name = tempfile.mkstemp(prefix="preview.", suffix=".part.mp4", dir=pdir)
+    os.close(fd)
+    part = Path(name)                         # renamed when complete
     try:
         r = subprocess.run([ffmpeg_bin(), "-v", "error", "-y", "-i", str(raw), "-vf", scale, "-c:v", "libx264",
                             "-preset", "veryfast", "-crf", "20", "-g", "15", "-pix_fmt", "yuv420p", "-an",
@@ -1088,8 +1130,9 @@ def _attach(view: str, pdir: Path | None, section: str | None = None):
         raise SystemExit(f"dolly: {msg}") from None
     except (OSError, ValueError, urllib.error.URLError):
         return None
-    def open_url() -> str:
-        return f"{base}/?k={call('/api/launch-code', {})['code']}#{st['view']}"
+    def open_url() -> str | None:
+        code = call("/api/launch-code", {"window_mode": _window_mode()})["code"]
+        return f"{base}/?k={code}#{st['view']}" if code else None
     return f"{base}/?t={tok}#{st['view']}", bool(st.get("page")), open_url
 
 
@@ -1139,6 +1182,10 @@ def _editor_browser_mode() -> str:
     return "accelerated-video" if os.environ.get("DOLLY_EDITOR_ACCELERATED_VIDEO") == "1" else "software-video"
 
 
+def _window_mode() -> str:
+    return "custom" if os.environ.get("DOLLY_BROWSER") else _editor_browser_mode()
+
+
 def _editor_profile() -> Path:
     data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
     if not data.is_absolute():
@@ -1161,56 +1208,61 @@ def _editor_window_matches(window: dict) -> bool:
     return (b"--disable-accelerated-video-decode" in args) == (_editor_browser_mode() == "software-video")
 
 
+def _reuse_editor(pdir: Path | None, open_browser: bool, view: str, section: str | None) -> bool:
+    got = _attach(view, Path(pdir).resolve() if pdir else None, section)
+    if not got:
+        return False
+    url, page_open, open_url = got
+    _drop_url_file(pdir)
+    if open_browser:
+        wins = editor_windows() if page_open else []
+        if not os.environ.get("DOLLY_BROWSER"):
+            # Reuse windows with the requested browser profile and decode flags.
+            wins = [w for w in wins if _editor_window_matches(w)]
+        if wins:
+            if os.environ.get("DOLLY_KEEP_FOCUS") == "1":
+                raise_window(wins[0]["address"])
+            else:
+                focus_window(wins[0]["address"])
+        else:
+            try:
+                new_url = open_url()
+                if new_url:
+                    launch(new_url)
+            except (OSError, ValueError, KeyError):
+                # An editor from before 0.7.2 may still be running across an update.
+                _retire_running_editor()
+                return False
+    print(url, flush=True)
+    return True
+
+
 def serve(pdir: Path | None, port: int = 0, open_browser: bool = True, view: str = "edit",
           section: str | None = None):
-    keep_focus = os.environ.get("DOLLY_KEEP_FOCUS") == "1"
-    if os.environ.get("DOLLY_EDITOR_NEW") != "1" and not port:
-        got = _attach(view, Path(pdir).resolve() if pdir else None, section)
-        if got:
-            url, page_open, open_url = got
-            _drop_url_file(pdir)
-            old = False
-            if open_browser:
-                wins = editor_windows() if page_open else []
-                if not os.environ.get("DOLLY_BROWSER"):
-                    # A legacy/shared-profile window cannot acquire our launch flags.
-                    # Leave it alone, but reuse only this mode's dedicated app window.
-                    wins = [w for w in wins if _editor_window_matches(w)]
-                if not wins:
-                    try:
-                        launch(open_url())         # the server outlived its window: one new window
-                    except (OSError, ValueError, KeyError):
-                        old = True                 # an editor from before 0.7.2 (still running across an
-                        _retire_running_editor()   # update) gives out no launch codes: start a new one
-                elif not keep_focus:
-                    focus_window(wins[0]["address"])
-                else:                              # after a recording: visible, but no focus taken
-                    raise_window(wins[0]["address"])
-            if not old:
-                print(url, flush=True)
-                return
-    ed = Editor(pdir, view=view)
-    ed.section = str(section) if section and view == "settings" else None
-    ed.start_preview()                     # in the background: the window does not wait for it
-    httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(ed))
-    base = f"http://127.0.0.1:{httpd.server_address[1]}"
-    url = f"{base}/?t={ed.token}#{ed.view}"
+    from ..fsutil import atomic_write_json
+
     reg = _registry_file()
-    try:
-        reg.parent.mkdir(parents=True, exist_ok=True)
-        tmp = reg.with_suffix(".tmp")
-        tmp.unlink(missing_ok=True)
-        # the token drives the editor: the file is this user's alone from the moment it exists
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
-        with os.fdopen(fd, "w") as f:
-            f.write(json.dumps({"pid": os.getpid(), "port": httpd.server_address[1], "token": ed.token}))
-        tmp.replace(reg)
-    except OSError:
-        reg = None
-    _drop_url_file(pdir)
-    print(url, flush=True)
-    if open_browser:
-        launch(f"{base}/?k={ed.launch_code()}#{ed.view}")
+    # The automatic post-recording open and the card action can arrive together.
+    # Serialize discovery through launch so they agree on which server owns the window.
+    with reg.with_name("editor.lock").open("a") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if os.environ.get("DOLLY_EDITOR_NEW") != "1" and not port and _reuse_editor(pdir, open_browser, view, section):
+            return
+        ed = Editor(pdir, view=view)
+        ed.section = str(section) if section and view == "settings" else None
+        ed.start_preview()
+        httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(ed))
+        base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        try:
+            atomic_write_json(reg, {"pid": os.getpid(), "port": httpd.server_address[1], "token": ed.token},
+                              durable=False, private=True)
+        except OSError:
+            reg = None
+        _drop_url_file(pdir)
+        print(f"{base}/?t={ed.token}#{ed.view}", flush=True)
+        if open_browser:
+            code = ed.launch_code(_window_mode())
+            launch(f"{base}/?k={code}#{ed.view}")
 
     def idle_watch():  # exit when the page has been gone for a while
         while True:

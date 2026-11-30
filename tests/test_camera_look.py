@@ -1,4 +1,5 @@
 """0.8.0 camera: a zoom-in never leaves its subject behind, and camera motion blur."""
+import math
 import sys
 from pathlib import Path
 
@@ -69,6 +70,24 @@ def test_camera_motion_blur_softens_a_quick_pan_only():
     s_on = compositor(MOVE_AWAY, {"camera": {"motion_blur": True}}, planned=still)
     s_off = compositor(MOVE_AWAY, {"camera": {"motion_blur": False}}, planned=still)
     assert gfx.same(s_on.compose_at(3.0, frame), s_off.compose_at(3.0, frame)) and s_on.blurred == 0
+
+
+def test_a_hard_cut_never_interpolates_or_blurs_between_shots():
+    frame = _stripes()
+    for fps in (30, 60):
+        i = int(2.9 * fps)
+        before = (i - 1) / fps
+        after = i / fps
+        planned = _planned([220.0] * i + [433.0] * (6 * fps - i))
+        planned.update(fps=fps, cuts=[i])
+        style = {"output": {"fps": fps}, "camera": {"motion_blur": True}}
+        comp = compositor(MOVE_AWAY, style, planned=planned)
+        assert comp.affine_at((before + after) / 2) == comp.affine_at(before)
+        assert comp.affine_at(after) != comp.affine_at(before)
+        for ts in (after, math.nextafter(after, before)):
+            assert comp.affine_at(ts) == comp.affine_at(after)
+            assert comp.camera_motion(ts) == 0
+            assert gfx.same(comp.compose_at(ts, frame), comp.compose_at(after + 1 / fps, frame))
 
 
 MOVE_AWAY = [{"t": 0.0, "type": "move", "x": -50, "y": -50}]

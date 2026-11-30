@@ -83,6 +83,8 @@ SCHEMA: list[dict] = [
     {"key": "privacy.solid_windows", "type": "enum", "default": "auto", "options": ["auto", "on", "off"]},
     # ---- Export
     {"key": "export.format", "type": "enum", "default": "mp4", "options": ["mp4", "gif"]},
+    {"key": "export.fps", "type": "enum", "default": "60", "options": ["24", "25", "30", "50", "60"]},
+    {"key": "export.gif_fps", "type": "enum", "default": "15", "options": ["10", "15", "20", "25"]},
     {"key": "export.quality", "type": "enum", "default": "high", "options": ["draft", "fast", "high", "best"]},
     {"key": "export.size_cap_mb", "type": "int", "default": 0, "min": 0, "max": 4000},
     {"key": "export.aspect", "type": "enum", "default": "16:9", "options": ["16:9", "9:16", "1:1"]},
@@ -387,6 +389,22 @@ def export_defaults(cfg: dict | None = None) -> dict:
     ex = cfg["export"]
     return {"format": ex["format"], "quality": ex["quality"], "aspect": ex["aspect"],
             "size_cap_mb": ex["size_cap_mb"], "also_vertical": ex["also_vertical"]}
+
+
+def export_frame_rates(cfg: dict | None = None) -> dict:
+    """Options and selected defaults for the export panel."""
+    cfg = cfg or load()
+    return {fmt: {"selected": int(cfg["export"][key]),
+                  "options": [int(n) for n in BY_KEY[f"export.{key}"]["options"]]}
+            for fmt, key in (("mp4", "fps"), ("gif", "gif_fps"))}
+
+
+def export_rate_overrides(cfg: dict | None = None) -> dict:
+    """Apply user preferences to old and new projects, preserving custom project rates at defaults."""
+    cfg = cfg or load()
+    return {section: {"fps": int(cfg["export"][key])}
+            for section, key in (("output", "fps"), ("gif", "gif_fps"))
+            if cfg["export"][key] != BY_KEY[f"export.{key}"]["default"]}
 
 
 def describe() -> dict:

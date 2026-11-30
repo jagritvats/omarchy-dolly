@@ -302,6 +302,31 @@ def test_export_settings(home, monkeypatch):
     assert any(p.name.startswith("raw.mkv") for p in (home / "data" / "Trash" / "files").iterdir())
 
 
+def test_export_frame_rate_defaults_and_overrides(home):
+    from dolly import config as C
+    from dolly.ff import probe
+
+    pdir = make_project(home, n=45, W=160, H=96, typing=False)
+
+    def check(name, expected, *args):
+        out = home / name
+        subprocess.run([sys.executable, "-m", "dolly.cli", "export", str(pdir), "--quiet",
+                        "--width", "160", "--quality", "fast", "-o", str(out), *args],
+                       cwd=ROOT, check=True, capture_output=True)
+        video = next(s for s in probe(out)["streams"] if s["codec_type"] == "video")
+        assert video["r_frame_rate"] == video["avg_frame_rate"] == f"{expected}/1"
+
+    assert C.export_frame_rates()["mp4"]["selected"] == 60
+    check("default.mp4", 60)
+    C.set_many({"export.fps": "25", "export.gif_fps": "20"})
+    assert C.export_frame_rates()["mp4"]["selected"] == 25
+    check("settings.mp4", 25)
+    check("plain.mp4", 25, "--plain")
+    check("selected.mp4", 50, "--fps", "50")
+    check("settings.gif", 20, "--gif")
+    check("selected.gif", 25, "--plain", "--gif", "--fps", "25")
+
+
 # ------------------------------------------------------------------ Sharing
 def test_sharing_default_target(home, monkeypatch):
     from dolly import config as C

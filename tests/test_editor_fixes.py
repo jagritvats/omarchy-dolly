@@ -221,41 +221,53 @@ def test_navigation_long_poll(editor, home):
 
 
 def test_serve_reuses_the_running_editor(home, monkeypatch):
-    """A second `dolly library --open` / `settings` / `edit` navigates the running editor and
-    returns: no second server, no second window (before: one window per call)."""
+    """The notification can be clicked while the automatic editor window is starting."""
     from dolly.editor import server as S
+
     launched = []
-    monkeypatch.setattr(S, "launch", lambda url: launched.append(url))
+    launching, release = threading.Event(), threading.Event()
+    pdir = make_project(home / "Videos" / "Dolly")
+
+    def launch(url):
+        launched.append(url)
+        launching.set()
+        release.wait(5)
+
+    monkeypatch.setattr(S, "launch", launch)
     monkeypatch.setattr(S, "editor_windows", lambda: [])
     monkeypatch.delenv("DOLLY_EDITOR_NEW", raising=False)
-    pdir = make_project(home / "Videos" / "Dolly")
-    t = threading.Thread(target=S.serve, args=(None,), kwargs={"view": "library"}, daemon=True)
-    t.start()
+    first = threading.Thread(target=S.serve, args=(pdir,), daemon=True)
+    first.start()
     reg = S._registry_file()
-    for _ in range(100):
-        if reg.exists():
-            break
-        time.sleep(0.05)
-    first = json.loads(reg.read_text())
-    assert len(launched) == 1
+    assert launching.wait(5)
+    original = json.loads(reg.read_text())
 
-    done = threading.Event()
-    t2 = threading.Thread(target=lambda: (S.serve(None, view="settings"), done.set()), daemon=True)
-    t2.start()
-    assert done.wait(10), "second call must return (it attaches) instead of serving again"
-    assert json.loads(reg.read_text()) == first                 # still the first editor
-    # the page never polled (no window): one window for the same server, not a new server
-    assert len(launched) == 2 and launched[1].startswith(f"http://127.0.0.1:{first['port']}/")
-    assert launched[1].endswith("#settings")
+    second = threading.Thread(target=S.serve, args=(pdir,), daemon=True)
+    second.start()
+    try:
+        assert second.is_alive() and len(launched) == 1
+        release.set()
+        second.join(5)
+        assert not second.is_alive() and len(launched) == 1
+        assert json.loads(reg.read_text()) == original
+        base = f"http://127.0.0.1:{original['port']}"
+        urllib.request.urlopen(launched[0], timeout=5).close()
 
-    S.serve(pdir, view="edit")                                   # open a recording in it
-    st = json.loads(urllib.request.urlopen(
-        f"http://127.0.0.1:{first['port']}/api/app?t={first['token']}", timeout=5).read())
-    assert st["view"] == "edit" and st["project"] == pdir.name
-    urllib.request.urlopen(urllib.request.Request(
-        f"http://127.0.0.1:{first['port']}/api/quit?t={first['token']}", data=b"{}", method="POST"), timeout=5)
-    t.join(5)
-    assert not reg.exists()                                       # the editor removed its entry on exit
+        active = {"address": "0xabc"}
+        focused = []
+        monkeypatch.setattr(S, "editor_windows", lambda: [active])
+        monkeypatch.setattr(S, "_editor_window_matches", lambda window: window == active)
+        monkeypatch.setattr(S, "focus_window", focused.append)
+        S.serve(pdir)
+        assert focused == ["0xabc"] and len(launched) == 1
+        app = json.loads(urllib.request.urlopen(f"{base}/api/app?t={original['token']}", timeout=5).read())
+        assert app["view"] == "edit" and app["project"] == pdir.name
+    finally:
+        release.set()
+        urllib.request.urlopen(urllib.request.Request(
+            f"http://127.0.0.1:{original['port']}/api/quit?t={original['token']}", data=b"{}", method="POST"), timeout=5)
+        first.join(5)
+    assert not reg.exists()
 
 
 def test_stale_registry_starts_a_fresh_editor(home):

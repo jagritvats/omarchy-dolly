@@ -231,16 +231,6 @@ def _reframe_aoi(tl, segments, aspect, fps, t_start, t_end, cfg, zoom_gain, omeg
                     for x0, y0, x1, y1, kind in zip(subj.x0, subj.y0, subj.x1, subj.y1, subj.kind)]
     pointer_need = [w if w <= base_w else 0.0 for w in pointer_need]
     shot_width = _action_framing(tl, segs, cfg, aoi, st, subj, aspect, fill_, max_w_ui, max_w_text, protected)
-    seg_of = [-1] * n
-    # abutting segments form one shot for the crop (no width change mid-action)
-    sid = -1
-    prev_end = -9.0
-    for sg in segs:
-        if sg.start - prev_end > 0.2:
-            sid += 1
-        prev_end = sg.end
-        for i in _span(st, sg.start, sg.end):
-            seg_of[i] = sid
     has_a = [v == v for v in subj.x0]                         # a subject at this step (NaN: none)
     step = max(1, int(0.1 / sim_dt))
 
@@ -328,7 +318,9 @@ def _reframe_aoi(tl, segments, aspect, fps, t_start, t_end, cfg, zoom_gain, omeg
     fc = [cx_[0], cy_[0]]
     for i in range(n):
         z = 1.0 + (lz[i] - 1.0) * zoom_gain
-        w_zoom = base_w / z if seg_of[i] >= 0 else base_w
+        # The planned zoom already holds across joined shots and eases out of other
+        # shots. Resetting to the full strip at each segment boundary caused a bounce.
+        w_zoom = base_w / z
         w = max(w_zoom, min(explicit_need[i] if protected[i] else need_f[i], max_w))
         if shot_width[i] and subj.kind[i] in (None, "cursor", "pointer", "typing") and not (
                 has_a[i] and (subj.x1[i] - subj.x0[i]) / fill_ > LETTERBOX_MAX * base_w):
