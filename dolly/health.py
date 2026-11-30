@@ -314,7 +314,7 @@ def _recording_live() -> bool:
     if read_state():
         return True
     ph = get_phase()
-    return ph.get("phase") in ("starting", "countdown", "finalizing") and bool(ph.get("pid")) and _alive(ph["pid"])
+    return ph.get("phase") in ("picking", "starting", "countdown", "finalizing") and bool(ph.get("pid")) and _alive(ph["pid"])
 
 
 def leftovers() -> list[str]:
@@ -421,7 +421,7 @@ def runtime_dir() -> Path:
 
 
 def set_phase(phase: str, **extra):
-    """idle | countdown | recording | paused | finalizing | rendering | exporting (bar + panel + editor)."""
+    """Publish the capture phase shared by the bar, the panel and the editor."""
     p = runtime_dir() / "phase.json"
     if phase == "idle":
         p.unlink(missing_ok=True)

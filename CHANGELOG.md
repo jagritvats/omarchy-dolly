@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.9.2 (2026-11-30)
+
+- Starting a recording from the bar gives feedback while Dolly prepares the recorder,
+  opens the picker, or counts down. Picker instructions explain how to select a
+  target and cancel.
+- The editor shows when it is preparing or loading the preview. If video decoding
+  or preview layout fails, retry from the editor while keeping the current edits.
+
 ## 0.9.1 (2026-11-30)
 
 - Choose 24, 25, 30, 50, 60, 90, or 120 fps for MP4 exports in the editor,

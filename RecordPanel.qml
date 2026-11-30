@@ -87,6 +87,7 @@ Panel {
   readonly property color dim: Qt.rgba(fg.r, fg.g, fg.b, 0.6)
   readonly property string ff: bar ? bar.fontFamily : Style.font.family
   readonly property bool recording: hostWidget ? hostWidget.recording : false
+  readonly property bool captureBusy: hostWidget ? hostWidget.captureBusy : false
 
   // ---------------------------------------------------------------- actions
   function persist(key, value) {
@@ -404,6 +405,16 @@ Panel {
                    onClicked: { root.close(); root.run(["settings"]) } }
         }
 
+        Column {
+          visible: root.captureBusy
+          width: parent.width; spacing: Style.space(6)
+          Label { width: parent.width; text: hostWidget ? hostWidget.captureMessage : ""
+                  wrapMode: Text.WordWrap; elide: Text.ElideNone }
+          ActionButton { visible: hostWidget && hostWidget.phase === "countdown"
+                         text: tr.t("panel.cancelCountdown"); bordered: true; foreground: root.fg; fontFamily: root.ff
+                         onClicked: root.run(["cancel"]) }
+        }
+
         // ---------------- while recording: controls
         Column {
           visible: root.recording
@@ -461,7 +472,7 @@ Panel {
 
         // ---------------- idle: capture, audio, camera
         Column {
-          visible: !root.recording
+          visible: !root.recording && !root.captureBusy
           width: parent.width; spacing: Style.space(9)
 
           PanelSectionHeader { text: tr.t("panel.capture"); foreground: root.fg; fontFamily: root.ff }
@@ -774,12 +785,12 @@ Panel {
         }
 
         // ---------------- instant replay (compact)
-        Toggle { objectName: "dolly-replay-toggle"; visible: !root.recording; width: parent.width; label: tr.t("panel.replayToggle")
+        Toggle { objectName: "dolly-replay-toggle"; visible: !root.recording && !root.captureBusy; width: parent.width; label: tr.t("panel.replayToggle")
                  checked: root.hostWidget ? root.hostWidget.replay : false
                  onClicked: if (root.hostWidget) root.hostWidget.toggleReplay(); foreground: root.fg; fontFamily: root.ff }
         Row {
           width: parent.width; spacing: Style.space(6)
-          visible: !root.recording && root.hostWidget ? root.hostWidget.replay : false
+          visible: !root.recording && !root.captureBusy && root.hostWidget ? root.hostWidget.replay : false
           ActionButton { text: tr.t("panel.replaySave").arg(30); foreground: root.fg; fontFamily: root.ff; bordered: true
                    onClicked: { root.close(); root.hostWidget.saveReplay(30) } }
           ActionButton { text: tr.t("panel.replaySave").arg(60); foreground: root.fg; fontFamily: root.ff; bordered: true

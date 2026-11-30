@@ -11,10 +11,10 @@ import "." as Compat
 // Dolly bar widget.
 //
 // Idle:       a record glyph; left click opens the record panel, right click
-//             starts a recording straight away with the saved defaults,
+//             starts with the saved capture mode, including its picker when needed,
 //             middle click opens the last recording in the editor.
-// Recording:  red dot + mm:ss timer; any click stops (and opens the editor).
-// Phases: starting (Record was pressed), countdown 3-2-1, recording, paused, finalizing,
+// Recording:  red dot + mm:ss timer; right click opens controls, left click stops.
+// Phases: starting, picking a window or area, countdown 3-2-1, recording, paused, finalizing,
 // rendering/exporting
 // NN % - the same state the panel and the editor show.
 //
@@ -58,6 +58,16 @@ BarWidget {
   property var config: ({})
 
   Compat.DollyTranslations { id: tr; directory: Qt.resolvedUrl("i18n") }
+  property bool startPending: false
+  readonly property bool captureBusy: root.startPending
+      || ["starting", "picking", "countdown", "finalizing"].indexOf(root.phase) !== -1
+  readonly property string captureMessage: {
+    if (root.phase === "starting" || root.startPending) return tr.t("capture.starting")
+    if (root.phase === "picking") return tr.t("capture.picking." + String(root.ph && root.ph["mode"] || "window"))
+    if (root.phase === "countdown") return tr.t("notify.countdown").arg(Math.max(1, root.countdownLeft))
+    if (root.phase === "finalizing") return tr.t("capture.finalizing")
+    return ""
+  }
 
   // bar-widget key -> config.json "group.key" (dolly/config.py BAR_KEYS)
   readonly property var barKeys: ({ mode: "capture.mode", countdown: "capture.countdown", fps: "capture.fps",
@@ -117,15 +127,20 @@ BarWidget {
 
   // Flags only for what the panel chose; everything else comes from Settings (config.json)
   function startRecording(opts) {
+    if (root.captureBusy || root.recording) return
     var o = opts || {}
-    var args = ["record"]
+    var args = ["record", "--desktop-feedback"]
     if (o.mode) args.push("--mode", o.mode)
     if (o.audio) args.push("--audio", o.audio)
     if (o.camera) args.push("--camera", o.camera)
     if (o.keys === false) args.push("--no-keys")
+    root.startPending = true
+    recordGiveUp.restart()
     close()
     run(args)
   }
+
+  Timer { id: recordGiveUp; interval: 4000; onTriggered: root.startPending = false }
 
   function togglePause() { run(["pause"]); Qt.callLater(refresh) }
   function toggleReplay() { run(["replay", root.replay ? "stop" : "start", "--seconds", String(setting("replaySeconds", 60))]) }
@@ -188,7 +203,7 @@ BarWidget {
   // records) and starts no process to learn the state:
   //   state.json    a recorder is up: recorder_pid, started, paused_at, paused_total, muted,
   //                 backend, preroll (true while the countdown runs)
-  //   phase.json    phase (countdown | recording | finalizing | ...), left, pid
+  //   phase.json    phase, countdown left, picker mode, pid
   //   replay.json   the instant-replay recorder: recorder_pid, seconds
   //   jobs/*.json   one per running export: kind, progress, pid
   //   ~/.config/dolly/config.json   Settings (mirrored into the widget's own entry)
@@ -224,7 +239,7 @@ BarWidget {
   function derive() {
     var st = root.st, ph = root.ph
     var phName = (ph && ph.phase && root.phaseAlive) ? String(ph.phase) : "idle"
-    var counting = !!(st && st.preroll === true && phName === "countdown")
+    var counting = !!(st && st.preroll === true)
     var stopping = phName === "finalizing" || root.stopRequested
     var rec = !!(st && st.recorder_pid && root.recorderAlive && !counting && !stopping)
     var paused = rec && !!st.paused_at
@@ -258,6 +273,7 @@ BarWidget {
   function setPhase(o) {
     root.ph = o
     root.phaseAlive = true
+    if (o && o.phase !== "idle") { root.startPending = false; recordGiveUp.stop() }
     phProc.path = procPath(o ? o.pid : 0)
     derive()
   }
@@ -529,22 +545,23 @@ BarWidget {
     // 󰑊 record (idle) / 󰑋 recording / 󰏤 paused; 󰑓 = instant replay buffer running
     text: root.phase === "countdown" ? ("󰑊 " + Math.max(1, root.countdownLeft))
         : root.recording ? ((root.paused ? "󰏤 " : "󰑋 ") + root.timerText + (root.muted ? " 󰍭" : ""))
-        : (root.phase === "finalizing" || root.phase === "starting") ? "󰑊 …"
+        : root.captureBusy ? "󰑊 …"
         : root.jobInfo ? ("󰑊 " + (root.jobProgress >= 0 ? Math.round(root.jobProgress * 100) + "%" : "…"))
         : (root.replay ? "󰑊 󰑓" : "󰑊")
     active: (root.recording && !root.paused) || root.phase === "countdown"
-    horizontalMargin: (root.recording || root.replay || root.phase !== "idle" || root.jobInfo) ? 8.75 : 6
-    tooltipText: (root.phase === "countdown" || root.phase === "starting") ? tr.t("bar.tooltip.countdown", "Dolly · Starting…")
-               : root.phase === "finalizing" ? tr.t("bar.tooltip.finalizing", "Dolly · Saving…")
+    horizontalMargin: (root.recording || root.replay || root.captureBusy || root.jobInfo) ? 8.75 : 6
+    tooltipText: root.captureBusy ? "Dolly · " + root.captureMessage
+                     + (root.phase === "countdown" ? " · " + tr.t("bar.tooltip.cancelCountdown") : "")
+               : root.recording ? (root.paused ? tr.t("bar.tooltip.paused", "Dolly · Paused")
+                                             : tr.t("bar.tooltip.recording", "Dolly · Recording — click to stop"))
                : root.jobInfo ? (root.jobProgress >= 0
                    ? tr.t("bar.tooltip.job", "Dolly · %1 %2%").arg(root.jobKind).arg(Math.round(root.jobProgress * 100))
                    : "Dolly · " + root.jobKind + "…")
-               : root.recording ? (root.paused ? tr.t("bar.tooltip.paused", "Dolly · Paused")
-                                             : tr.t("bar.tooltip.recording", "Dolly · Recording — click to stop"))
                : root.replay ? tr.t("bar.tooltip.replay", "Dolly · Replay (%1 s)").arg(root.replaySeconds)
                : tr.t("bar.tooltip.idle", "Dolly Recorder")
     onPressed: function(b) {
       if (root.phase === "countdown") { root.run(["cancel"]); return }
+      if (root.captureBusy) { if (panelLoader.item) panelLoader.item.open(); return }
       // while recording, right-click opens the controls (pause, mute mic, stop, discard)
       if (root.recording) { if (b === Qt.RightButton) { if (panelLoader.item) panelLoader.item.open() } else root.stopRecording() }
       else if (root.replay && b === Qt.RightButton) root.saveReplay(30)

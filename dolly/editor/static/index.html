@@ -111,6 +111,10 @@ input[type=text]{width:100%;background:var(--bg-d)}
 .stage{position:relative;display:flex;align-items:center;justify-content:center;padding:18px;min-height:0}
 canvas#view{max-width:100%;max-height:100%;box-shadow:0 0 0 1px var(--line);background:#000}
 canvas#view.drawing{cursor:crosshair}
+.preview-status{position:absolute;inset:auto 18px 24px;margin-inline:auto;display:flex;pointer-events:none;align-items:center;gap:10px;
+  width:max-content;max-width:calc(100% - 36px);padding:9px 12px;border:1px solid var(--line);background:var(--bg);color:var(--fg-b);font-size:12px}
+.preview-status[hidden]{display:none}
+.preview-status button{pointer-events:auto}
 .side{grid-row:2/4;grid-column:2;background:var(--bg);border-left:1px solid var(--line);padding:14px 16px;overflow-y:auto}
 .h{font-size:10.5px;letter-spacing:.14em;text-transform:uppercase;color:var(--fg-d);margin:0 0 8px;font-weight:700;display:flex;justify-content:space-between;align-items:center}
 .grp{margin-bottom:16px;padding-bottom:14px;border-bottom:1px solid var(--line)}
@@ -238,7 +242,10 @@ canvas#view.drawing{cursor:crosshair}
     <button class="pri" id="shareTop" title="Share (Ctrl+E)">Share</button>
   </div>
 
-  <div class="stage"><canvas id="view"></canvas></div>
+  <div class="stage">
+    <canvas id="view"></canvas>
+    <div class="preview-status" id="previewStatus"><span id="previewMessage" role="status">Opening recording…</span><button id="previewRetry" hidden>Retry</button></div>
+  </div>
 
   <div class="side">
     <div class="grp" id="segpanel"><div class="h" id="segtitle">Selection</div>
@@ -393,7 +400,8 @@ canvas#view.drawing{cursor:crosshair}
 <script>
 "use strict";
 const TOKEN = new URLSearchParams(location.search).get('t');
-const api = (p, body) => fetch(p + (p.includes('?') ? '&' : '?') + 't=' + TOKEN, body ? {method:'POST', headers:{'Content-Type':'application/json'}, body: JSON.stringify(body)} : {}).then(r => r.json());
+const api = (p, body, signal) => fetch(p + (p.includes('?') ? '&' : '?') + 't=' + TOKEN,
+  body ? {method:'POST', headers:{'Content-Type':'application/json'}, body:JSON.stringify(body), signal} : {signal}).then(r => r.json());
 const $ = s => document.querySelector(s);
 const fmtT = t => { t = Math.max(0, t); const m = Math.floor(t / 60), s = t - m * 60; return m + ':' + (s < 10 ? '0' : '') + s.toFixed(2) };
 // one size rule everywhere (same as dolly/units.py human_size): 412 KB, 4.7 MB, 41 MB, 1.3 GB
@@ -415,7 +423,24 @@ function redo(){ if(!fut.length) return; hist.push(snapshot()); restore(fut.pop(
 function restore(s){ Object.assign(S, JSON.parse(s)); lastSnap=s; syncControls(); drawTimeline(); scheduleSave(); scheduleRepath() }
 let saveT=null; function scheduleSave(){ clearTimeout(saveT); saveT=setTimeout(async()=>{ const r=await api('/api/save', {segments:S.segments, style:S.style, trim:S.trim, speed:S.speed, privacy:S.privacy, captions:S.captions, cuts:S.cuts}); if(r&&r.error) toast('Not saved: '+r.error) }, 400) }
 let pathT=null; function scheduleRepath(){ clearTimeout(pathT); pathT=setTimeout(repath, 250) }
-async function repath(){ PATH = await api('/api/path', {fps:30, segments:S.segments, style:S.style, aspect}); buildBg(); render() }
+let pathRequest=0, pathFailed=false;
+async function repath(){
+  const request=++pathRequest;
+  pathFailed=false;
+  syncPlayback();
+  try {
+    const path=await api('/api/path',{fps:30,segments:S.segments,style:S.style,aspect},AbortSignal.timeout(60000));
+    if(request!==pathRequest) return;
+    if(!path?.geom) throw new Error('preview layout unavailable');
+    PATH=path;
+    buildBg();
+    render();
+  } catch(e) {
+    if(request===pathRequest) pathFailed=true;
+  } finally {
+    if(request===pathRequest) syncPlayback();
+  }
+}
 
 // ------------------------------------------------------------ preview
 function themeGradient(preset){ return P.theme.gradients[preset]||P.theme.gradients['theme-glow'] }
@@ -433,7 +458,7 @@ function buildBg(){
   bgCanvas=document.createElement('canvas'); bgCanvas.width=G.OW; bgCanvas.height=G.OH;
   const b=bgCanvas.getContext('2d'), bg=S.style.background||{};
   const wim=bg.type==='wallpaper'?(bgImg(bg.path)||wallImgs[bg.index]):null;
-  if(wim){ const im=wim, s=Math.max(G.OW/im.naturalWidth,G.OH/im.naturalHeight);
+  if(wim?.complete&&wim.naturalWidth){ const im=wim, s=Math.max(G.OW/im.naturalWidth,G.OH/im.naturalHeight);
     b.filter=bg.blur?`blur(${bg.blur*G.OW/1920}px)`:'none'; b.drawImage(im,(G.OW-im.naturalWidth*s)/2,(G.OH-im.naturalHeight*s)/2,im.naturalWidth*s,im.naturalHeight*s); b.filter='none' }
   else { const g=bg.stops?{stops:bg.stops,angle:bg.angle||135}:themeGradient(bg.preset); const a=g.angle*Math.PI/180, dx=Math.sin(a), dy=-Math.cos(a), half=Math.abs(G.OW/2*dx)+Math.abs(G.OH/2*dy);
     const lg=b.createLinearGradient(G.OW/2-dx*half,G.OH/2-dy*half,G.OW/2+dx*half,G.OH/2+dy*half); g.stops.forEach((c,i)=>lg.addColorStop(i/(g.stops.length-1),c)); b.fillStyle=lg; b.fillRect(0,0,G.OW,G.OH) }
@@ -604,12 +629,34 @@ cv.addEventListener('click',e=>{ if(!pickingFocus) return; pickingFocus=false; c
   s.focus=toVideo(ox,oy); s.follow=false; s.source='manual'; commit(); drawTimeline(); toast('Focus point set') });
 
 // ------------------------------------------------------------ playback
-const playButton=$('#play');
-let playbackFrame=0;
+const playButton=$('#play'), previewRetry=$('#previewRetry');
+let playbackFrame=0, mediaState='opening', mediaTimer=0, previewAttempt=0;
+const previewMessages={
+  opening:'Opening recording…', preparing:'Preparing preview…', loading:'Loading preview…',
+  buffering:'Buffering preview…', layout:'Preparing preview layout…',
+  mediaError:'Could not play the recording preview.', missing:'The original recording is unavailable.',
+  layoutError:'Could not update the preview layout.', projectError:'Could not open the recording.',
+};
 function seek(t){ vid.currentTime=Math.max(0,Math.min(P.video.duration-0.01,t)); updatePH(); render() }
 function syncPlayback(){
-  playButton.disabled=vid.readyState<HTMLMediaElement.HAVE_CURRENT_DATA||!!vid.error;
+  const state=mediaState==='ready'?(pathFailed?'layoutError':PATH?'ready':'layout'):mediaState;
+  const message=previewMessages[state]||'';
+  const label=$('#previewMessage');
+  if(label.textContent!==message) label.textContent=message;
+  $('#previewStatus').hidden=!message;
+  previewRetry.hidden=!['mediaError','layoutError','missing','projectError'].includes(state);
+  playButton.disabled=vid.paused&&(mediaState!=='ready'||!PATH||vid.readyState<HTMLMediaElement.HAVE_CURRENT_DATA);
   playButton.textContent=vid.paused?'▶':'❚❚';
+}
+function setMediaState(state){
+  clearTimeout(mediaTimer);
+  mediaState=state;
+  if(state==='loading'||state==='buffering') mediaTimer=setTimeout(()=>failPreview(),15000);
+  syncPlayback();
+}
+function failPreview(){
+  vid.pause();
+  setMediaState('mediaError');
 }
 function updatePlayback(){
   playbackFrame=0;
@@ -628,19 +675,35 @@ function updatePlayback(){
   updatePH();
   render();
 }
-for(const event of ['play','pause','ended','emptied','loadeddata','canplay']) vid.addEventListener(event,syncPlayback);
-vid.addEventListener('play',()=>{ if(!playbackFrame) playbackFrame=requestAnimationFrame(updatePlayback) });
-for(const event of ['seeked','loadeddata','ended']) vid.addEventListener(event,()=>{ if(P){ updatePH(); render() } });
-vid.addEventListener('error',()=>{
+vid.addEventListener('play',()=>{
   syncPlayback();
-  if(P) toast('Could not load the recording preview.');
+  if(!playbackFrame) playbackFrame=requestAnimationFrame(updatePlayback);
 });
+vid.addEventListener('pause',()=>{
+  if(mediaState==='buffering'&&vid.readyState>=HTMLMediaElement.HAVE_CURRENT_DATA) setMediaState('ready');
+  else syncPlayback();
+});
+for(const event of ['seeked','loadeddata','ended']) vid.addEventListener(event,()=>{ if(P){ updatePH(); render() } });
+for(const event of ['loadeddata','canplay','playing']) vid.addEventListener(event,()=>{
+  if(mediaState==='loading'||mediaState==='buffering') setMediaState('ready');
+});
+vid.addEventListener('ended',syncPlayback);
+vid.addEventListener('waiting',()=>{
+  if(!vid.paused&&mediaState==='ready') setMediaState('buffering');
+});
+vid.addEventListener('error',()=>{ if(vid.hasAttribute('src')) failPreview() });
 playButton.onclick=async()=>{
   if(!vid.paused){ vid.pause(); return }
   if(vid.currentTime>=S.trim[1]-0.05||vid.currentTime<S.trim[0]) seek(S.trim[0]);
+  const attempt=previewAttempt;
   try{ await vid.play() }
-  catch(e){ if(e.name!=='AbortError') toast('Could not play the recording preview.') }
+  catch(e){ if(e.name!=='AbortError'&&attempt===previewAttempt) failPreview() }
   finally{ syncPlayback() }
+};
+previewRetry.onclick=()=>{
+  if(!P){ setMediaState('opening'); show('edit') }
+  else if(mediaState==='ready'&&pathFailed) repath();
+  else preparePreview(true);
 };
 
 // ------------------------------------------------------------ controls
@@ -742,26 +805,49 @@ async function pollState(){ try{ const st=await api('/api/state'); if(st.theme&&
 // page's own "no zooms" is not saved over the plan (the server ignores it as well).
 let planT=null, planBusy=false;
 function planNote(){ let el=$('#planNote'); if(!el){ el=document.createElement('span'); el.id='planNote'; el.style.cssText='margin-left:10px;opacity:.75;font-size:12px'; const host=$('#pmeta'); if(host&&host.parentNode) host.parentNode.insertBefore(el, host.nextSibling) }
-  const zooms=!!(P&&P.analysis==='pending'), prev=!!(P&&P.preview==='pending');
-  el.textContent=[prev?'preparing preview…':'', zooms?'planning zooms…':''].filter(Boolean).join(' · ');
+  const zooms=!!(P&&P.analysis==='pending');
+  el.textContent=zooms?'planning zooms…':'';
   for(const id of ['#reauto','#speedDetect']){ const b=$(id); if(b) b.disabled=zooms } }
 function loadVideo(){
-  if(vid.hasAttribute('src')) return;
   const t=vid.currentTime;
+  setMediaState('loading');
   vid.src='/media/raw.mp4?t='+TOKEN;
-  if(P.has_webcam&&P.camera_mode!=='live') camv.src='/media/webcam.mp4?t='+TOKEN;
+  if(P.has_webcam&&P.camera_mode!=='live'&&!camv.hasAttribute('src')) camv.src='/media/webcam.mp4?t='+TOKEN;
   seek(t);
+}
+async function preparePreview(retry=false){
+  const attempt=++previewAttempt;
+  setMediaState('preparing');
+  try {
+    let result;
+    if(retry){
+      const t=vid.currentTime;
+      vid.removeAttribute('src');
+      vid.load();
+      seek(t);
+      result=await api('/api/preview',{dir:P.dir},AbortSignal.timeout(10000));
+    } else result={preview:P.preview};
+    while(attempt===previewAttempt&&result.preview==='pending'){
+      await new Promise(resolve=>setTimeout(resolve,500));
+      result=await api('/api/preview',null,AbortSignal.timeout(10000));
+    }
+    if(attempt!==previewAttempt) return;
+    if(result.preview==='ready') loadVideo();
+    else if(result.preview==='missing') setMediaState('missing');
+    else failPreview();
+  } catch(e) {
+    if(attempt===previewAttempt) failPreview();
+  }
 }
 function waitForPlan(){ planNote(); clearInterval(planT); planT=setInterval(async()=>{ if(!P){ clearInterval(planT); return } if(planBusy) return; planBusy=true;
   try{ const r=await api('/api/plan'); if(!r||r.error) return;
-    if(P.preview==='pending'&&r.preview==='ready'){ P.preview='ready'; loadVideo(); planNote() }
     if(P.analysis==='pending'&&r.analysis==='ready'){ P.analysis='ready'; const mine=(S.segments||[]).filter(s=>s.source==='manual');
       S.segments=r.segments||[]; if((r.speed||[]).length) S.speed=r.speed;
       if(mine.length){ // zooms added by hand while waiting stay; the automatic ones make room for them
         await api('/api/save',{segments:[...S.segments,...mine].sort((a,b)=>a.start-b.start)}); const a=await api('/api/auto',{keep_manual:true}); if(a&&a.segments) S.segments=a.segments }
       P.segments=S.segments; sel=null; lastSnap=snapshot(); planNote(); drawTimeline(); scheduleRepath();
       toast(`${S.segments.length} zoom${S.segments.length===1?'':'s'} planned`) }
-    if(P.analysis!=='pending'&&P.preview!=='pending') clearInterval(planT)
+    if(P.analysis!=='pending') clearInterval(planT)
   }catch(e){}finally{ planBusy=false } }, 700) }
 function capInfo(){ const n=(S.captions||[]).length, tr=P.transcriber;
   $('#capInfo').textContent=!P.has_audio?'no sound recorded':n?`${n} captions`:'';
@@ -769,14 +855,21 @@ function capInfo(){ const n=(S.captions||[]).length, tr=P.transcriber;
   $('#capHint').textContent=tr||!P.has_audio?'':'To transcribe, turn on Dictation in Omarchy (Omarchy menu › Setup › Defaults › Dictation › Voxtype). You can also type captions: C adds one at the playhead.' }
 async function init(){
   if(P) return;
-  P=await api('/api/project'); if(P.error){ P=null; show('library'); return } S={segments:P.segments,style:P.style,trim:P.trim,speed:P.speed||[],privacy:P.privacy||[],captions:P.captions||[],cuts:P.cuts||[]}; lastSnap=snapshot();
+  const project=await api('/api/project',null,AbortSignal.timeout(60000));
+  if(project.error) throw new Error(project.error);
+  P=project; S={segments:P.segments,style:P.style,trim:P.trim,speed:P.speed||[],privacy:P.privacy||[],captions:P.captions||[],cuts:P.cuts||[]}; lastSnap=snapshot();
   seek(Math.max(S.trim[0],Math.min(P.video.duration*0.1,2)));
-  if(P.preview!=='pending') loadVideo();
-  if(P.analysis==='pending'||P.preview==='pending') waitForPlan();
+  preparePreview();
+  if(P.analysis==='pending') waitForPlan();
   $('#pname').textContent=P.name; $('#pmeta').textContent=`${fmtT(P.video.duration)} · ${P.video.w}×${P.video.h} · ${P.capture.fps&&Math.abs(P.capture.fps-P.video.fps)>1?`${P.capture.fps} fps (file ${Math.round(P.video.fps)})`:`${Math.round(P.video.fps)} fps`} · ${P.capture.backend||''}${P.capture.click_source?' · clicks: '+P.capture.click_source:''}`;
   $('#dur').textContent='/ '+fmtT(P.video.duration); $('#themeName').textContent='Theme: '+P.theme.name;
   applyTheme(THEME||P.theme);
-  wallImgs=await Promise.all(P.theme.wallpapers.map((w,i)=>new Promise(res=>{ const im=new Image(); im.onload=()=>res(im); im.onerror=()=>res(null); im.src=`/media/wallpaper/${i}?t=${TOKEN}` })));
+  wallImgs=P.theme.wallpapers.map((w,i)=>{
+    const image=new Image();
+    image.onload=()=>{ if(PATH){ buildBg(); render() } };
+    image.src=`/media/wallpaper/${i}?t=${TOKEN}`;
+    return image;
+  });
   buildKeyEvents();
   bindRange('padding',()=>S.style.padding,v=>S.style.padding=v,v=>Math.round(v*100)+'%'); bindRange('radius',()=>S.style.radius,v=>S.style.radius=v,v=>v+'px');
   bindRange('shadow',()=>S.style.shadow,v=>S.style.shadow=v,v=>Math.round(v*100)+'%'); bindRange('csize',()=>S.style.cursor.size,v=>S.style.cursor.size=v,v=>v.toFixed(1)+'×');
@@ -873,7 +966,7 @@ function show(v){ if(v==='edit'&&!APP.project){ v='library' } VIEW=v; for(const 
   if(v==='edit'&&!editorInit){
     if(P) showExportRates(pick('fmt'));
     else editorInit=init().then(()=>{ if(P&&VIEW==='edit'&&APP.view==='share') openShare() })
-      .catch(()=>toast('Could not open the recording.')).finally(()=>{ editorInit=null });
+      .catch(()=>setMediaState('projectError')).finally(()=>{ editorInit=null });
   }
 }
 document.querySelectorAll('#nav .tab').forEach(t=>t.onclick=()=>{ if(!t.classList.contains('dis')) show(t.dataset.v) });

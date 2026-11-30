@@ -23,6 +23,8 @@ there (Editor.launch_code).
     POST /api/export            {format, quality, width, fps} -> starts job
     GET  /api/export/status     progress of the running job
     GET  /media/raw.mp4         the recording (Range requests supported)
+    GET  /api/preview           preview readiness, independent of zoom analysis
+    POST /api/preview           rebuild the current recording preview
     GET  /media/wallpaper/N     theme wallpaper thumbnails
     GET  /media/export/<name>   finished export
     POST /api/open              open exports folder / file with xdg-open
@@ -158,10 +160,10 @@ class Editor:
                     end = self._codes.pop(c)
         return end is not None and end >= time.time()
 
-    def start_preview(self) -> None:
+    def start_preview(self, *, rebuild: bool = False) -> None:
         """Encode the browser-friendly preview of the open take in the background. The
         window opens and shows the take's timeline at once; the page loads the video when
-        /api/plan says the preview is ready. (It used to be encoded before the window opened:
+        /api/preview says the preview is ready. (It used to be encoded before the window opened:
         a wait that grew with the length of the take.)"""
         proj = self.proj
         if not proj:
@@ -169,9 +171,10 @@ class Editor:
         d = proj.dir
         with self._preview_lock:
             self._previews = {path: worker for path, worker in self._previews.items() if worker.is_alive()}
-            if d in self._previews or _current_preview(d, proj.raw):
+            if d in self._previews or not proj.raw.exists() or (not rebuild and _current_preview(d, proj.raw)):
                 return
-            worker = threading.Thread(target=ensure_preview, args=(d,), daemon=True)
+            worker = threading.Thread(target=ensure_preview, args=(d,),
+                                      kwargs={"rebuild": True} if rebuild else {}, daemon=True)
             self._previews[d] = worker
             worker.start()
 
@@ -180,6 +183,12 @@ class Editor:
         with self._preview_lock:
             worker = self._previews.get(proj.dir) if proj else None
             return worker is not None and worker.is_alive()
+
+    def preview_status(self) -> dict:
+        proj = self.proj
+        if not proj or not proj.raw.exists():
+            return {"preview": "missing"}
+        return {"preview": "pending" if self.preview_pending() else "ready"}
 
     def plan_pending(self) -> bool:
         """The open take's zoom plan is still being worked out (dolly.analysis). A job that
@@ -644,39 +653,43 @@ def make_handler(ed: Editor):
             n = int(self.headers.get("Content-Length", 0) or 0)
             return json.loads(self.rfile.read(n) or b"{}") if n else {}
 
-        def _file(self, path: Path, ctype=None):
-            if not path.exists():
+        def _file(self, path: Path, ctype=None, *, no_store=False):
+            try:
+                f = path.open("rb")
+            except FileNotFoundError:
                 return self.send_error(404)
-            size = path.stat().st_size
-            ctype = ctype or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
-            rng = self.headers.get("Range")
-            start, end = 0, size - 1
-            if rng:
-                m = re.match(r"bytes=(\d*)-(\d*)", rng)
-                if m:
-                    if m.group(1):
-                        start = int(m.group(1))
-                        end = int(m.group(2)) if m.group(2) else size - 1
-                    else:
-                        start = size - int(m.group(2))
-                end = min(end, size - 1)
-                self.send_response(206)
-                self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
-            else:
-                self.send_response(200)
-            self.send_header("Content-Type", ctype)
-            self.send_header("Accept-Ranges", "bytes")
-            self.send_header("Content-Length", str(end - start + 1))
-            # a file from a recording folder or ~/Pictures is shown, never run: opened as a
-            # page of its own (an .html or .svg someone put there) it gets no script. Plain
-            # video, audio, pictures and fonts cannot hold script and are left alone (a video
-            # opened in a tab does not play in a sandbox).
-            self.send_header("X-Content-Type-Options", "nosniff")
-            kind = ctype.split(";")[0].strip().lower()
-            if not kind.startswith(("video/", "audio/", "font/", "image/")) or "svg" in kind:
-                self.send_header("Content-Security-Policy", "sandbox")
-            self.end_headers()
-            with open(path, "rb") as f:
+            with f:                        # Retry may replace the proxy while a Range request is in flight.
+                size = os.fstat(f.fileno()).st_size
+                ctype = ctype or mimetypes.guess_type(str(path))[0] or "application/octet-stream"
+                rng = self.headers.get("Range")
+                start, end = 0, size - 1
+                if rng:
+                    m = re.match(r"bytes=(\d*)-(\d*)", rng)
+                    if m:
+                        if m.group(1):
+                            start = int(m.group(1))
+                            end = int(m.group(2)) if m.group(2) else size - 1
+                        else:
+                            start = size - int(m.group(2))
+                    end = min(end, size - 1)
+                    self.send_response(206)
+                    self.send_header("Content-Range", f"bytes {start}-{end}/{size}")
+                else:
+                    self.send_response(200)
+                self.send_header("Content-Type", ctype)
+                self.send_header("Accept-Ranges", "bytes")
+                if no_store:
+                    self.send_header("Cache-Control", "no-store")
+                self.send_header("Content-Length", str(end - start + 1))
+                # a file from a recording folder or ~/Pictures is shown, never run: opened as a
+                # page of its own (an .html or .svg someone put there) it gets no script. Plain
+                # video, audio, pictures and fonts cannot hold script and are left alone (a video
+                # opened in a tab does not play in a sandbox).
+                self.send_header("X-Content-Type-Options", "nosniff")
+                kind = ctype.split(";")[0].strip().lower()
+                if not kind.startswith(("video/", "audio/", "font/", "image/")) or "svg" in kind:
+                    self.send_header("Content-Security-Policy", "sandbox")
+                self.end_headers()
                 f.seek(start)
                 left = end - start + 1
                 while left > 0:
@@ -768,6 +781,8 @@ def make_handler(ed: Editor):
                                        "phase": health.get_phase().get("phase", "idle"), "jobs": health.jobs()})
                 if u.path == "/api/plan":
                     return self._json(ed.plan_payload())
+                if u.path == "/api/preview":
+                    return self._json(ed.preview_status())
                 if u.path == "/api/path":
                     return self._json(ed.path_payload(float(q.get("fps", ["30"])[0]), aspect=q.get("aspect", ["16:9"])[0]))
                 if u.path == "/api/share/presets":
@@ -793,7 +808,9 @@ def make_handler(ed: Editor):
                 if u.path == "/media/raw.mp4":
                     proj = ed.proj
                     prev = _current_preview(proj.dir, proj.raw)
-                    return self._file(prev or proj.raw, "video/mp4")
+                    media = prev or proj.raw
+                    ctype = "video/x-matroska" if media.suffix == ".mkv" else "video/mp4"
+                    return self._file(media, ctype, no_store=True)
                 if u.path.startswith("/media/wallpaper/"):
                     i = int(u.path.rsplit("/", 1)[1])
                     walls = projmod.wallpapers()
@@ -852,6 +869,11 @@ def make_handler(ed: Editor):
                     return self._json(ed.settings_payload())
                 if ed.proj is None and u.path != "/api/quit":
                     return self._json({"error": "no recording open"}, 409)
+                if u.path == "/api/preview":
+                    if body.get("dir") != str(ed.proj.dir):
+                        return self._json({"error": "recording changed"}, 409)
+                    ed.start_preview(rebuild=True)
+                    return self._json(ed.preview_status())
                 if u.path == "/api/save":
                     ed.save(body)
                     return self._json({"ok": True})
@@ -1067,15 +1089,15 @@ def _current_preview(pdir: Path, raw: Path) -> Path | None:
     return None
 
 
-def ensure_preview(pdir: Path):
+def ensure_preview(pdir: Path, *, rebuild: bool = False):
     """Browsers can't always decode the raw capture (e.g. 4:4:4, huge res,
     VFR). Make a light, seekable, all-keyframe-ish preview proxy once."""
     from ..ff import ffmpeg_bin
     prev = pdir / "preview.mp4"
     raw = projmod.Project(pdir).raw
-    if _current_preview(pdir, raw):
+    if not rebuild and _current_preview(pdir, raw):
         return
-    scale = "scale='min(1920,iw)':-2"
+    scale = "scale='min(1920,trunc(iw/2)*2)':-2"
     fd, name = tempfile.mkstemp(prefix="preview.", suffix=".part.mp4", dir=pdir)
     os.close(fd)
     part = Path(name)                         # renamed when complete

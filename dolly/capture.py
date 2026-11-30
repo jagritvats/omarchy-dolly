@@ -26,6 +26,7 @@ import signal
 import subprocess
 import sys
 import time
+from contextlib import ExitStack
 from pathlib import Path
 
 from . import project as projmod
@@ -142,21 +143,10 @@ def _dismiss_toast(summary: str | None):
         pass
 
 
-def _osd_available() -> bool:
-    """Omarchy's on-screen display (the shell's "osd" target) is there to be used."""
-    if os.environ.get("DOLLY_COUNTDOWN", "osd") == "cards" or not _have("omarchy-shell"):
-        return False
-    root = Path(os.environ.get("OMARCHY_PATH") or "/usr/share/omarchy")
-    return (root / "shell" / "plugins" / "osd").is_dir()
-
-
-def _osd(*args):
-    """One call to the shell's on-screen display, not waited for."""
-    try:
-        subprocess.Popen(["omarchy-shell", "-q", "osd", *args], stdin=subprocess.DEVNULL,
-                         stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
-    except OSError:
-        pass
+def _osd(*args) -> bool:
+    """Wait for the running shell to acknowledge this OSD change."""
+    from .health import _shell
+    return _shell("osd", *args, timeout=0.25) == "ok"
 
 
 # The record glyph of the bar button (nf-md-record). The on-screen display draws a name it
@@ -164,12 +154,26 @@ def _osd(*args):
 OSD_ICON = chr(0xF044A)
 
 
-def _osd_countdown(i: int):
-    """"Recording in 3" where Omarchy shows volume and brightness. It stays up a little
-    longer than a second so the next number replaces it without a gap; the last one is
-    closed by the countdown itself before the take starts."""
-    _osd("show", json.dumps({"icon": OSD_ICON, "message": t("notify.countdown", i), "value": "", "progressText": "",
-                             "max": "100", "duration": str(1150 if i > 1 else 700)}))
+def _show_osd(message: str, duration: int) -> bool:
+    return _osd("show", json.dumps({"icon": OSD_ICON, "message": message, "duration": str(duration)}))
+
+
+def _start_tip(ui: ExitStack, title: str, message: str):
+    """Show a transient prompt whose owner takes it down before the recorder starts."""
+    if _show_osd(message or title, 4500):
+        ui.callback(_osd, "close")
+        return
+    from .health import _shell
+    # Only use a card where Dolly can dismiss it before handing off to the recorder.
+    if not _have("omarchy-notification-send") or not (_shell("notifications", "count", timeout=0.25) or "").isdigit():
+        return
+    try:
+        subprocess.run(["omarchy-notification-send", "--app-name", "Dolly", "--transient", "-g", OSD_ICON,
+                        "-t", "3500", title, message], timeout=0.5, check=True,
+                       stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    except (OSError, subprocess.SubprocessError):
+        pass
+    ui.callback(_dismiss_toast, title)
 
 
 def _toasts_at_start() -> int:
@@ -206,7 +210,7 @@ def _record_argv(a) -> list[str]:
             out += [f"--{k}", str(v)]
     if getattr(a, "backend", None) not in (None, "auto"):
         out += ["--backend", a.backend]
-    for flag in ("no_keys", "no_dnd"):
+    for flag in ("no_keys", "no_dnd", "desktop_feedback"):
         if getattr(a, flag, None):
             out.append("--" + flag.replace("_", "-"))
     return out + ["--ignore-disk"]
@@ -458,19 +462,19 @@ def countdown(n: int, alive=None, last_call=None, last_call_s: float = 0.5):
         raise Cancelled()
     old = signal.signal(signal.SIGTERM, _cancel)
     shown = None
-    osd = _osd_available()                 # Omarchy's own on-screen display; cards where there is none
+    osd = os.environ.get("DOLLY_COUNTDOWN", "osd") != "cards"
     osd_up = False
     try:
         t_end = time.monotonic() + n
         for i in range(n, 0, -1):
             set_phase("countdown", left=i)
             if osd:
-                _osd_countdown(i)
-                osd_up = True
-            else:
+                osd = _show_osd(t("notify.countdown", i), 1150 if i > 1 else 650)
+                osd_up = osd_up or osd
+            if not osd:
                 _dismiss_toast(shown)      # one card at a time, and none may outlive the countdown:
                 shown = t("notify.countdown", i)   # the shell keeps a card longer than it is asked to
-                notify(shown, t("notify.countdownBody", "Super+Alt+R"), timeout=900 if i > 1 else 550)
+                notify(shown, t("notify.countdownCancel"), timeout=900 if i > 1 else 550)
             tick_end = t_end - (i - 1)
             while True:
                 left = tick_end - time.monotonic()
@@ -669,7 +673,7 @@ def _notification_layers() -> list:
 
 
 def start(a):
-    """Pick -> countdown -> recorder -> logger. Raw video goes to raw.mkv: Matroska stays
+    """Pick -> recorder and logger -> countdown. Raw video goes to raw.mkv: Matroska stays
     playable when the recorder is killed (crash, power loss), unlike an MP4 without
     its index. Window mode records the monitor and follows the picked window."""
     from . import health
@@ -677,8 +681,22 @@ def start(a):
     if read_state():
         notify(t("notify.alreadyRecording"), t("notify.alreadyRecordingBody"), urgency="normal", timeout=5000)
         raise SystemExit("dolly: already recording; use `dolly stop` (or the record hotkey / bar timer)")
+    if health.get_phase().get("phase") in ("picking", "starting", "finalizing"):
+        raise SystemExit("dolly: a recording is starting or being saved; check the Dolly bar button")
     _recover_stale()
     health.heal(key_repeat=False)            # whatever an earlier, killed recording left changed on the desktop
+    health.set_phase("starting")
+    with ExitStack() as ui:
+        try:
+            _start_capture(a, t_invoke, ui)
+        finally:
+            phase = health.get_phase()
+            if phase.get("pid") == os.getpid() and phase.get("phase") in ("picking", "starting"):
+                health.set_phase("idle")
+
+
+def _start_capture(a, t_invoke: float, ui: ExitStack):
+    from . import health
     # a VM can't use gpu-screen-recorder: say what is missing and where to install it, before
     # any disk note, picker, countdown or DND. A missing python-cairo does not hold a
     # recording back: it is recorded, finalized and exported plain without it, and the
@@ -707,18 +725,28 @@ def start(a):
         raise SystemExit(f"dolly: {other} is already recording; stop it first")
     if plan["level"] == "warn":
         _notify_disk(a, plan)
+    pick = getattr(a, "pick", None)       # supplied by --window/--monitor/--region or a storyboard
+    picking = pick is None and a.mode in ("window", "region")
     try:
         from . import hypr
         hypr.marker_no_anim()      # a fading sync marker costs the first seconds of a still take
     except Exception:              # never refuse a recording over this
         pass
     toasts_before = _toasts_at_start()     # cards whose pixels can outlast the shell's count
+    if picking:
+        tip = "drag" if a.mode == "region" and not _have("omarchy-capture-region") else a.mode
+        health.set_phase("picking", mode=tip)
+        _start_tip(ui, t("notify.pickTitle"), t(f"capture.picking.{tip}"))
+    elif getattr(a, "desktop_feedback", False):
+        _start_tip(ui, t("capture.starting"), t("notify.preparingBody"))
     t_pick = time.monotonic()
     try:
-        tgt = pick_target(a.mode, getattr(a, "pick", None))      # pick: named by --window/--monitor/--region
+        tgt = pick_target(a.mode, pick)
     except Cancelled:
-        health.set_phase("idle")
         return
+    if picking:
+        ui.close()
+        health.set_phase("starting")
     if time.monotonic() - t_pick > 0.5:
         toasts_before = _toast_count()     # a pick by hand took a while: count again
     target_addr = None
@@ -733,9 +761,7 @@ def start(a):
         _notify_cannot_record(root, e.strerror or str(e))
         raise SystemExit(f"dolly: cannot record into {root}: {e.strerror or e}") from None
     raw = pdir / ("raw.mp4" if os.environ.get("DOLLY_CONTAINER") == "mp4" else "raw.mkv")
-    # from here until the state file exists the desktop is being changed for this take: say so,
-    # so nothing (the watcher of the previous take, `dolly recover`) mistakes it for leftovers
-    health.set_phase("starting")
+    # The starting phase also keeps the previous watchdog from healing these changes.
     # quiet notifications while recording (Settings > Privacy; restored on stop)
     dnd_prev = health.dnd_begin() if getattr(a, "dnd", True) else None
     awake = health.awake_begin()             # no screensaver (150 s) or lock (300 s) inside a take
@@ -777,6 +803,7 @@ def start(a):
     for tr in tracks:
         if tr.get("error"):
             warn.append(t("notify.trackFailed", t(f"audio.{tr['track']}"), tr["error"]))
+    ui.close()                                # the hint is off screen even with a zero countdown
     chosen, proc = None, None
     for backend in backend_order(a.backend):
         cmd = recorder_cmd(backend, tgt, raw, a.fps, [], light=getattr(a, "responsive", True))
@@ -1262,8 +1289,10 @@ def toggle(a):
             mode = os.environ.get("DOLLY_MODE")
             mic = desktop_audio = webcam = no_keys = fps = countdown = solid = no_dnd = None
             backend = "auto"
-        if os.environ.get("DOLLY_COUNTDOWN"):
-            A.countdown = int(os.environ["DOLLY_COUNTDOWN"])
+        try:
+            A.countdown = int(os.environ.get("DOLLY_COUNTDOWN", ""))
+        except ValueError:
+            pass
         from .cli import apply_record_defaults
         apply_record_defaults(A)
         start(A)
@@ -1276,8 +1305,8 @@ def status(a):
     from . import health
     ph = health.get_phase()
     phase = ph.get("phase", "idle")
-    if _counting_down(st):
-        st = None                 # recorder and logger are up (pre-roll); the take has not started
+    if (st and st.get("preroll")) or phase == "finalizing":
+        st = None                 # a recorder process can still exist before "go" and during saving
     if st:
         phase = "paused" if st.get("paused_at") else "recording"
     if getattr(a, "json", False):
@@ -1299,6 +1328,9 @@ def status(a):
         print(f"{phase} {_clock(elapsed(st))}" + (", microphone muted" if st.get("muted") else ""))
     elif phase == "countdown":
         print(f"countdown {ph.get('left', 0)}")
+    elif phase in ("picking", "starting", "finalizing"):
+        print({"picking": "waiting for a capture selection", "starting": "preparing to record",
+               "finalizing": "saving recording"}[phase])
     else:
         print("not recording" + (f" ({phase})" if phase != "idle" else ""))
     raise SystemExit(0 if st else 1)

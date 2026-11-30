@@ -676,6 +676,7 @@ def _main(argv=None):
     r.add_argument("--fps", type=int, default=None, choices=[30, 60],
                    help="30 or 60, the same two as Settings > Capture (default: the setting)")
     r.add_argument("--countdown", type=int, default=None)
+    r.add_argument("--desktop-feedback", action="store_true", help=argparse.SUPPRESS)
     r.add_argument("--no-dnd", action="store_true", default=None, help="leave notifications on")
     r.add_argument("--backend", choices=["auto", "gsr", "gsr-cpu", "wf-recorder"], default="auto")
     r.add_argument("--ignore-disk", action="store_true",
