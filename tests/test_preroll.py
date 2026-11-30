@@ -59,11 +59,20 @@ def test_countdown_is_recorded_and_the_take_starts_at_go(env):
     assert trim[0] == pytest.approx(go, abs=0.02)                     # ...and not in the clip
 
 
-def test_no_countdown_no_go(env):
-    r = dolly(env, "record", "--mode", "screen", "--countdown", "0", "--fps", "30")
+def test_no_countdown_no_go_and_start_tip_is_gone_before_capture(env, tmp_path):
+    trace = tmp_path / "desktop-feedback"
+    env["DOLLY_TEST_FEEDBACK_TRACE"] = str(trace)
+    shell = tmp_path / "bin" / "omarchy-shell"
+    shell.write_text('#!/bin/sh\n[ "$1" = osd ] || exit 1\nprintf "%s\\n" "$2" >> "$DOLLY_TEST_FEEDBACK_TRACE"\necho ok\n')
+    shell.chmod(0o755)
+    recorder = tmp_path / "bin" / "gpu-screen-recorder"
+    recorder.write_text(recorder.read_text().replace('out="";',
+                        'echo record >> "$DOLLY_TEST_FEEDBACK_TRACE"\nout="";', 1))
+    r = dolly(env, "record", "--mode", "screen", "--countdown", "0", "--fps", "30", "--desktop-feedback")
     pdir = Path(r.stdout.strip().splitlines()[-1])
     time.sleep(1.5)
     dolly(env, "stop")
+    assert trace.read_text().splitlines() == ["show", "close", "record"]
     assert json.loads((pdir / "events.json").read_text())["capture"]["go"] is None
     assert json.loads((pdir / "capture.json").read_text())["countdown"] == 0
 

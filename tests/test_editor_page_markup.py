@@ -173,3 +173,60 @@ def test_repeated_navigation_loads_the_editor_once(browser, hostile):
     assert len(requests) == 1
     requests[0].continue_()
     pg.wait_for_selector("#zlane .it")
+
+
+def test_preview_retry_preserves_the_timeline_and_playhead(browser, hostile):
+    ed, base = hostile
+    pg = browser.new_page(viewport={"width": 1500, "height": 950})
+    raw = "**/media/raw.mp4?*"
+    pg.route(raw, lambda route: route.abort())
+    pg.goto(f"{base}/?t={ed.token}#edit")
+    message = pg.locator("#previewMessage")
+    retry = pg.locator("#previewRetry")
+    pw.expect(message).to_have_text("Could not play the recording preview.")
+    pw.expect(retry).to_be_visible()
+    pg.evaluate("S.trim = [0.2, 3.2]; seek(1.1)")
+
+    pg.unroute(raw)
+    retry.click()
+    pw.expect(pg.locator("#play")).to_be_enabled()
+    pw.expect(pg.locator("#previewStatus")).to_be_hidden()
+    assert pg.evaluate("S.trim") == [0.2, 3.2]
+    assert pg.evaluate("vid.currentTime") == pytest.approx(1.1)
+    assert (ed.proj.dir / "preview.mp4").is_file()
+
+
+def test_preview_loads_even_if_zoom_analysis_status_cannot_be_read(browser, hostile, monkeypatch):
+    ed, base = hostile
+    pending = True
+    monkeypatch.setattr(ed, "preview_pending", lambda: pending)
+    monkeypatch.setattr(ed, "plan_pending", lambda: True)
+    pg = browser.new_page(viewport={"width": 1500, "height": 950})
+    pg.route("**/api/plan?*", lambda route: route.abort())
+    pg.goto(f"{base}/?t={ed.token}#edit")
+    pw.expect(pg.locator("#previewMessage")).to_have_text("Preparing preview…")
+
+    pending = False
+    pw.expect(pg.locator("#play")).to_be_enabled()
+    pw.expect(pg.locator("#previewStatus")).to_be_hidden()
+    pw.expect(pg.locator("#planNote")).to_have_text("planning zooms…")
+
+
+def test_preview_layout_failure_can_be_retried_without_reloading_the_video(browser, hostile):
+    ed, base = hostile
+    pg = browser.new_page(viewport={"width": 1500, "height": 950})
+    layout = "**/api/path?*"
+    pg.route(layout, lambda route: route.fulfill(status=500, json={"error": "layout failed"}))
+    pg.goto(f"{base}/?t={ed.token}#edit")
+    pw.expect(pg.locator("#previewMessage")).to_have_text("Could not update the preview layout.")
+    pw.expect(pg.locator("#play")).to_be_disabled()
+    pg.evaluate("seek(1.1)")
+    media_requests = []
+    pg.on("request", lambda request: media_requests.append(request.url) if "/media/raw.mp4?" in request.url else None)
+
+    pg.unroute(layout)
+    pg.locator("#previewRetry").click()
+    pw.expect(pg.locator("#play")).to_be_enabled()
+    pw.expect(pg.locator("#previewStatus")).to_be_hidden()
+    assert pg.evaluate("vid.currentTime") == pytest.approx(1.1)
+    assert not media_requests
