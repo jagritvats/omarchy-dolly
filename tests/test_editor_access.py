@@ -34,7 +34,7 @@ from dolly.editor import server as S  # noqa: E402
 @pytest.fixture()
 def editor(proj):
     ed = S.Editor(proj)
-    httpd = ThreadingHTTPServer(("127.0.0.1", 0), S.make_handler(ed))
+    httpd = S.EditorHTTPServer(("127.0.0.1", 0), S.make_handler(ed))
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
     yield ed, httpd.server_address[1]
     httpd.shutdown()
@@ -50,6 +50,42 @@ def get(port, path, headers=None, method="GET", body=None):
         return r.status, dict(r.getheaders()), r.read()
     finally:
         c.close()
+
+
+def test_editor_reserves_a_connection_slot_before_dispatch(monkeypatch):
+    class OneConnection(S.EditorHTTPServer):
+        max_connections = 1
+
+    ed = S.Editor(None)
+    dispatched, closed = [], []
+    monkeypatch.setattr(ThreadingHTTPServer, "process_request", lambda self, r, a: dispatched.append(r))
+    monkeypatch.setattr(ThreadingHTTPServer, "process_request_thread", lambda self, r, a: None)
+    with OneConnection(("127.0.0.1", 0), S.make_handler(ed), bind_and_activate=False) as httpd:
+        monkeypatch.setattr(httpd, "shutdown_request", closed.append)
+        httpd.process_request("first", None)
+        httpd.process_request("second", None)
+        assert dispatched == ["first"] and closed == ["second"]
+        httpd.process_request_thread("first", None)
+        httpd.process_request("third", None)
+        assert dispatched == ["first", "third"]
+        httpd.process_request_thread("third", None)
+
+
+def test_editor_header_reads_share_one_deadline(monkeypatch):
+    from unittest.mock import Mock
+
+    connection = Mock()
+    reader = S._RequestReader(connection)
+    reader.deadline = 5.0
+    times = iter((1.0, 4.0, 5.0))
+    monkeypatch.setattr(S.time, "monotonic", lambda: next(times))
+    buffer = bytearray(16)
+    reader.readinto(buffer)
+    reader.readinto(buffer)
+    with pytest.raises(TimeoutError):
+        reader.readinto(buffer)
+    assert [args[0] for args, _ in connection.settimeout.call_args_list] == [4.0, 1.0]
+    assert connection.recv_into.call_count == 2
 
 
 # ------------------------------------------------------------------ the other end's user id

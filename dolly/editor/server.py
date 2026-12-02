@@ -11,6 +11,9 @@ Serves the single-page editor plus a small JSON API for one project. Binds to
 - only this page: a Host or Origin that is not this server is refused (a web page in the
   user's own browser cannot post here, also not under a made-up host name).
 
+The server caps concurrent connections and limits the total time to read each request's
+headers, before any of these checks can take place.
+
 The browser is not started with the token on its command line (any local user can read
 command lines): it gets an address with a code that works once, and is sent on from
 there (Editor.launch_code).
@@ -44,6 +47,7 @@ from __future__ import annotations
 
 import fcntl
 import hmac
+import io
 import json
 import mimetypes
 import os
@@ -96,6 +100,53 @@ def peer_uid(client, server, table: str = "/proc/net/tcp") -> int | None:
 
 LAUNCH_CODE_SECONDS = 120.0
 WINDOW_START_GRACE = 8.0             # allow Chromium to map its app window and load the page
+HEADER_TIMEOUT = 5.0
+REQUEST_IO_TIMEOUT = 30.0
+
+
+class EditorHTTPServer(ThreadingHTTPServer):
+    max_connections = 32
+    request_queue_size = max_connections
+
+    def __init__(self, *args, **kwargs):
+        self._slots = threading.BoundedSemaphore(self.max_connections)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        # Reserve the slot before ThreadingHTTPServer starts a worker.
+        if not self._slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self._slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self._slots.release()
+
+
+class _RequestReader(io.RawIOBase):
+    """Apply one deadline across all socket reads of a request line and its headers."""
+
+    def __init__(self, connection):
+        self.connection = connection
+        self.deadline = None
+
+    def readable(self):
+        return True
+
+    def readinto(self, buffer):
+        if self.deadline is not None:
+            remaining = self.deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("editor request headers timed out")
+            self.connection.settimeout(remaining)
+        return self.connection.recv_into(buffer)
 
 
 class Job:
@@ -587,6 +638,26 @@ PAGE_CSP = ("default-src 'none'; script-src 'nonce-{nonce}'; style-src 'self' 'u
 def make_handler(ed: Editor):
     class H(BaseHTTPRequestHandler):
         server_version = "dolly-editor"
+
+        def setup(self):
+            super().setup()
+            self.rfile.close()
+            self._reader = _RequestReader(self.connection)
+            self.rfile = io.BufferedReader(self._reader)
+
+        def handle_one_request(self):
+            self._reader.deadline = time.monotonic() + HEADER_TIMEOUT
+            super().handle_one_request()
+
+        def parse_request(self):
+            try:
+                parsed = super().parse_request()
+                if time.monotonic() >= self._reader.deadline:
+                    raise TimeoutError("editor request headers timed out")
+                return parsed
+            finally:
+                self._reader.deadline = None
+                self.connection.settimeout(REQUEST_IO_TIMEOUT)
 
         def log_message(self, *a):
             pass
@@ -1273,7 +1344,7 @@ def serve(pdir: Path | None, port: int = 0, open_browser: bool = True, view: str
         ed = Editor(pdir, view=view)
         ed.section = str(section) if section and view == "settings" else None
         ed.start_preview()
-        httpd = ThreadingHTTPServer(("127.0.0.1", port), make_handler(ed))
+        httpd = EditorHTTPServer(("127.0.0.1", port), make_handler(ed))
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
         try:
             atomic_write_json(reg, {"pid": os.getpid(), "port": httpd.server_address[1], "token": ed.token},
