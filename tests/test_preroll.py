@@ -77,6 +77,33 @@ def test_no_countdown_no_go_and_start_tip_is_gone_before_capture(env, tmp_path):
     assert json.loads((pdir / "capture.json").read_text())["countdown"] == 0
 
 
+def test_desktop_cursor_stays_in_the_capture_without_a_redraw(env, tmp_path):
+    config = tmp_path / "config.json"
+    config.write_text(json.dumps({"capture": {"cursor": "desktop"}}))
+    env["DOLLY_CONFIG"] = str(config)
+    result = dolly(env, "record", "--mode", "screen", "--countdown", "0", "--fps", "30")
+    take = Path(result.stdout.strip().splitlines()[-1])
+    time.sleep(1.1)
+    dolly(env, "stop")
+
+    assert "-cursor yes" in (take / "recorder.log").read_text()
+    events = json.loads((take / "events.json").read_text())
+    project = json.loads((take / "project.json").read_text())
+    assert events["capture"]["cursor_baked"] is True
+    assert project["style"]["cursor"]["enabled"] is False
+
+
+def test_auto_cursor_keeps_forced_software_cursor(monkeypatch):
+    def get_option(command):
+        assert command == "getoption cursor:no_hardware_cursors"
+        return {"int": 1}
+
+    monkeypatch.setattr(capture, "hypr_json", get_option)
+    assert capture.use_desktop_cursor() is True
+    monkeypatch.setattr(capture, "hypr_json", lambda _command: {"int": 2})
+    assert capture.use_desktop_cursor() is False
+
+
 @pytest.mark.parametrize("how", ["cancel", "toggle", "stop"])
 def test_ending_the_countdown_leaves_nothing_behind(env, how):
     p, _seen = _counting(env)

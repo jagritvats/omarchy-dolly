@@ -30,7 +30,7 @@ import time
 from pathlib import Path
 
 from . import project as projmod
-from .capture import _alive, _have, notify, pick_target, shell_refresh
+from .capture import _alive, _have, notify, pick_target, shell_refresh, use_desktop_cursor
 from .i18n import t
 from .logger import runtime_dir
 from . import fsutil
@@ -77,9 +77,11 @@ def start(a):
     fsutil.atomic_write_json(work / "capture.json", {"region": region, "scale": scale, "target_info": tgt.to_meta()})
     log = open(work / "recorder.log", "a")
     proc = None
+    desktop_cursor = use_desktop_cursor()
     for backend in (["gsr", "gsr-cpu"] if os.environ.get("DOLLY_BACKEND") in (None, "", "auto")
                     else [os.environ["DOLLY_BACKEND"]]):
-        cmd = ["gpu-screen-recorder", *tgt.gsr_args(), "-f", "60", "-cursor", "no", "-k", "h264", "-q", "very_high",
+        cmd = ["gpu-screen-recorder", *tgt.gsr_args(), "-f", "60", "-cursor", "yes" if desktop_cursor else "no",
+               "-k", "h264", "-q", "very_high",
                "-c", "mp4", "-r", str(secs), "-replay-storage", "ram", "-o", str(outdir)]
         cmd += ["-encoder", "cpu"] if backend == "gsr-cpu" else ["-fallback-cpu-encoding", "yes"]
         log.write(f"\n=== {time.strftime('%F %T')} replay backend={backend}\n$ {' '.join(cmd)}\n")
@@ -106,7 +108,7 @@ def start(a):
                               stdout=log, stderr=log, env=env, start_new_session=True)
     st = {"recorder_pid": proc.pid, "logger_pid": logger.pid, "seconds": secs, "outdir": str(outdir),
           "work": str(work), "region": region, "scale": scale, "monitor": monitor, "fps": 60,
-          "started": time.time(), "backend": backend}
+          "started": time.time(), "backend": backend, "cursor_baked": desktop_cursor}
     fsutil.atomic_write_json(state_file(), st, durable=False)
     from .guards import set_replay
     set_replay(st.get("recorder_pid"))
@@ -177,7 +179,7 @@ def save(a):
             e["ms"] = round((m - start_mono) * 1000, 1)
             f.write(json.dumps(e) + "\n")
     meta = {"backend": st["backend"], "region": st["region"], "scale": st["scale"], "monitor": st["monitor"],
-            "fps": st["fps"], "cursor_baked": False, "mode": "replay", "replay_save_mono": save_mono,
+            "fps": st["fps"], "cursor_baked": st.get("cursor_baked", False), "mode": "replay", "replay_save_mono": save_mono,
             "started": time.time() - dur}
     fsutil.atomic_write_json(pdir / "capture.json", meta, indent=2)
     finalize(pdir)

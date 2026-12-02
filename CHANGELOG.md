@@ -1,12 +1,18 @@
 # Changelog
 
-## 0.9.2 (2026-11-30)
+## 0.9.2 (2026-12-02)
 
 - Starting a recording from the bar gives feedback while Dolly prepares the recorder,
   opens the picker, or counts down. Picker instructions explain how to select a
   target and cancel.
 - The editor shows when it is preparing or loading the preview. If video decoding
   or preview layout fails, retry from the editor while keeping the current edits.
+- Preserve a custom desktop cursor in recordings and replay with Settings › Capture ›
+  Recorded cursor. Auto keeps the desktop cursor when Hyprland forces software
+  cursors, so Dolly does not redraw a second one.
+- Save Settings slider changes when moving between Settings, Library and the editor.
+- Bound the local editor's concurrent connections and the time it spends reading
+  each request's headers.
 
 ## 0.9.1 (2026-11-30)
 

@@ -617,14 +617,27 @@ def wf_preset(light: bool = True) -> str:
     return "ultrafast" if light else "veryfast"
 
 
-def recorder_cmd(backend: str, target, out: Path, fps: int, audio: list[str], light: bool = True) -> list[str]:
+def use_desktop_cursor() -> bool:
+    from .config import get
+
+    mode = get("capture.cursor")
+    if mode != "auto":
+        return mode == "desktop"
+    # A software cursor is already in the compositor's frames. Suppressing the
+    # recorder's hardware cursor layer alone cannot remove it.
+    option = hypr_json("getoption cursor:no_hardware_cursors") or {}
+    return option.get("int") == 1
+
+
+def recorder_cmd(backend: str, target, out: Path, fps: int, audio: list[str], light: bool = True,
+                 *, desktop_cursor: bool = False) -> list[str]:
     """`target` is a monitors.Target. Geometry mirrors omarchy-capture-screenrecording:
     gsr `-w NAME -s RES` for a monitor (RES caps above 4K, else 0x0 = native) or
     `-w WxH+X+Y` (logical; gsr scales to physical itself); wf-recorder `-o NAME`
     or `-g "X,Y WxH"` (same logical space)."""
     if backend in ("gsr", "gsr-cpu"):
         cmd = ["gpu-screen-recorder", *target.gsr_args()]
-        cmd += ["-f", str(fps), "-fm", "cfr", "-cursor", "no", "-k", "h264", "-q", "ultra",
+        cmd += ["-f", str(fps), "-fm", "cfr", "-cursor", "yes" if desktop_cursor else "no", "-k", "h264", "-q", "ultra",
                 "-c", out.suffix.lstrip(".") or "mkv", "-o", str(out)]
         if backend == "gsr-cpu":
             cmd += ["-encoder", "cpu"]
@@ -803,10 +816,12 @@ def _start_capture(a, t_invoke: float, ui: ExitStack):
     for tr in tracks:
         if tr.get("error"):
             warn.append(t("notify.trackFailed", t(f"audio.{tr['track']}"), tr["error"]))
+    desktop_cursor = use_desktop_cursor()
     ui.close()                                # the hint is off screen even with a zero countdown
     chosen, proc = None, None
     for backend in backend_order(a.backend):
-        cmd = recorder_cmd(backend, tgt, raw, a.fps, [], light=getattr(a, "responsive", True))
+        cmd = recorder_cmd(backend, tgt, raw, a.fps, [], light=getattr(a, "responsive", True),
+                           desktop_cursor=desktop_cursor)
         log.write(f"\n=== {time.strftime('%F %T')} backend={backend}\n$ {' '.join(cmd)}\n")
         log.flush()
         try:
@@ -866,7 +881,7 @@ def _start_capture(a, t_invoke: float, ui: ExitStack):
     meta = {"backend": chosen, "region": region, "scale": scale, "monitor": monitor, "fps": a.fps,
             "target_info": tgt.to_meta(), "monitors": _monitor_snapshot(),
             "xwayland_zero_scaling": health.xwayland_zero_scaling(),
-            "cursor_baked": chosen == "wf", "mode": a.mode, "target": target_addr, "started": time.time(),
+            "cursor_baked": desktop_cursor or chosen == "wf", "mode": a.mode, "target": target_addr, "started": time.time(),
             "t0_mono": t_ready, "clock_wall": clock_wall, "clock_mono": clock_mono,
             "recorder_pid": proc.pid, "container": raw.suffix.lstrip("."),
             "audio_mode": getattr(a, "audio", "none"), "audio_tracks": live_tracks, "audio_warnings": warn,
