@@ -26,6 +26,7 @@ SCHEMA: list[dict] = [
     {"key": "capture.mode", "type": "enum", "default": "window", "options": ["screen", "window", "region"]},
     {"key": "capture.countdown", "type": "int", "default": 3, "min": 0, "max": 10},
     {"key": "capture.fps", "type": "enum", "default": "60", "options": ["30", "60"]},
+    {"key": "capture.cursor", "type": "enum", "default": "auto", "options": ["auto", "desktop", "dolly"]},
     {"key": "capture.keys", "type": "bool", "default": True},
     # software recorder only (wf-recorder: VMs, machines without a working GPU recorder)
     {"key": "capture.responsive", "type": "bool", "default": True},

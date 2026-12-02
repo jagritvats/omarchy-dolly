@@ -324,6 +324,10 @@ above. (`wf-recorder`, if Set up added it in a virtual machine, is still what re
   `~/.local/state/dolly/dolly.log`. Please attach both to a bug report.
 - A recording's files are written safely: if one is damaged (power loss), Dolly
   restores the previous version and keeps the broken copy as `*.damaged`.
+- To preserve a custom cursor theme, choose **Desktop** under Settings › Capture ›
+  Recorded cursor. Auto also keeps the desktop cursor when Hyprland forces software
+  cursors. If an older take already shows two cursors, turn off **Re-drawn cursor**
+  in the editor before exporting.
 
 The editor window uses its own browser profile with hardware **video decoding** off,
 because on some GPU drivers Chromium on Wayland shows the preview black. Your normal

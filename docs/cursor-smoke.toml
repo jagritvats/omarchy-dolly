@@ -1,0 +1,32 @@
+title = "Dolly desktop cursor"
+record = "window:term"
+aspect = ["16:9"]
+quality = "fast"
+speed = 35
+max_seconds = 20
+
+[[setup]]
+open = "foot --app-id=dolly-cursor-smoke --title=Dolly-Cursor-Smoke -o main.font=monospace:size=18 /bin/bash --noprofile --norc"
+as = "term"
+
+[[step]]
+type = "printf 'Desktop cursor\\n'"
+enter = true
+
+[[step]]
+wait = "quiet"
+timeout = 2
+
+[[step]]
+click = "25%,25%"
+in = "term"
+
+[[step]]
+move = "65%,40%"
+in = "term"
+
+[[step]]
+wait = 2
+
+[[cleanup]]
+close = "term"

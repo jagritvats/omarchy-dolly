@@ -175,6 +175,40 @@ def test_repeated_navigation_loads_the_editor_once(browser, hostile):
     pg.wait_for_selector("#zlane .it")
 
 
+def test_settings_sliders_survive_navigation_and_overlapping_edits(browser, hostile):
+    ed, base = hostile
+    pg = browser.new_page(viewport={"width": 1500, "height": 950})
+    delayed = []
+
+    def delay_first_save(route):
+        if route.request.method == "POST" and not delayed:
+            delayed.append(route)
+        else:
+            route.continue_()
+
+    pg.route("**/api/settings?*", delay_first_save)
+    pg.goto(f"{base}/?t={ed.token}#settings")
+    padding = pg.locator("#s_look_padding")
+    radius = pg.locator("#s_look_radius")
+    with pg.expect_request(lambda r: r.method == "POST" and "/api/settings?" in r.url):
+        padding.press("ArrowRight")
+    padding.press("ArrowRight")
+    radius.press("ArrowRight")
+    values = padding.input_value(), radius.input_value()
+
+    pg.locator('#nav [data-v="library"]').click()
+    pg.locator('#nav [data-v="settings"]').click()
+    pw.expect(padding).to_have_value(values[0])
+    pw.expect(radius).to_have_value(values[1])
+    pw.expect(pg.locator("#s_look_radius_v")).to_have_text(values[1])
+
+    delayed[0].continue_()
+    pw.expect(pg.locator("#sv_look_radius.on")).to_be_attached()
+    pg.reload()
+    pw.expect(padding).to_have_value(values[0])
+    pw.expect(radius).to_have_value(values[1])
+
+
 def test_preview_retry_preserves_the_timeline_and_playhead(browser, hostile):
     ed, base = hostile
     pg = browser.new_page(viewport={"width": 1500, "height": 950})

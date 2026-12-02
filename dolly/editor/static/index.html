@@ -278,10 +278,10 @@ canvas#view.drawing{cursor:crosshair}
       <div class="row"><label>Shadow</label><input type="range" min="0" max="1" step="0.05" id="shadow"><span class="v" id="shadowv"></span></div>
     </div>
     <div class="grp"><div class="h">Cursor &amp; effects</div>
-      <div class="note" id="bakedNote" style="display:none">This recording has the real cursor (wf-recorder). Re-drawn cursor effects need gpu-screen-recorder. Size still sets the click ripple; Smooth still steadies how the camera follows the pointer.</div>
+      <div class="note" id="bakedNote" style="display:none">This recording includes the desktop cursor. Size still sets the click ripple, and Smooth still steadies how the camera follows the pointer.</div>
       <div class="row"><label>Size</label><input type="range" min="0.8" max="3" step="0.1" id="csize"><span class="v" id="csizev"></span></div>
       <div class="row"><label>Smooth</label><input type="range" min="0" max="1" step="0.05" id="csmooth"><span class="v" id="csmoothv"></span></div>
-      <div class="tg" data-k="cursor.enabled"><span>Re-drawn cursor</span><i></i></div>
+      <div class="tg" data-k="cursor.enabled" title="Turn this off if the recording already includes a cursor"><span>Re-drawn cursor</span><i></i></div>
       <div class="tg" data-k="cursor.ripple"><span>Click ripple</span><i></i></div>
       <div class="tg" data-k="cursor.motion_blur"><span>Cursor motion blur</span><i></i></div>
       <div class="tg" data-k="camera.motion_blur" title="Softens quick pans and zooms in the export, like a camera shutter"><span>Camera motion blur</span><i></i></div>
@@ -875,10 +875,10 @@ async function init(){
   bindRange('shadow',()=>S.style.shadow,v=>S.style.shadow=v,v=>Math.round(v*100)+'%'); bindRange('csize',()=>S.style.cursor.size,v=>S.style.cursor.size=v,v=>v.toFixed(1)+'×');
   bindRange('csmooth',()=>S.style.cursor.smoothing,v=>S.style.cursor.smoothing=v,v=>Math.round(v*100)+'%'); bindRange('sync',()=>S.style.sync_offset||0,v=>S.style.sync_offset=v,v=>(v>=0?'+':'')+v.toFixed(2)+'s'); bindRange('bgblur',()=>(S.style.background.blur||0),v=>S.style.background.blur=v,v=>v+'px');
   document.querySelectorAll('.tg[data-k]').forEach(e=>e.onclick=()=>{ if(e.classList.contains('dis')) return; setK(e.dataset.k,!getK(e.dataset.k)); e.classList.toggle('on'); commit(); drawTimeline(); render() });
-  // wf-recorder recorded the real cursor: there is no cursor to re-draw or motion-blur
+  // With the desktop cursor in the frame, the cursor overlay and its blur stay off.
   // (Size still sizes the click ripple, Smooth still steadies the camera's pointer following)
   const baked=!!(P.capture||{}).cursor_baked; $('#bakedNote').style.display=baked?'block':'none';
-  for(const k of BAKED_OFF){ const e=document.querySelector(`.tg[data-k="${k}"]`); if(e){ e.classList.toggle('dis',baked); e.title=baked?'Not available: this recording has the real cursor (wf-recorder)':'' } }
+  for(const k of BAKED_OFF){ const e=document.querySelector(`.tg[data-k="${k}"]`); if(e){ e.classList.toggle('dis',baked); if(baked) e.title='This recording includes the desktop cursor.' } }
   syncControls();
   if(!P.has_audio){ $('#tgDenoise').classList.add('dis'); $('#tgDuck').classList.add('dis') }
   else if(!P.capture.mic) $('#tgDenoise').title='Applies to microphone recordings only';
@@ -1006,6 +1006,7 @@ $('#lgrid').addEventListener('click',async e=>{ const card=e.target.closest('.ca
 
 // ---- Settings
 const SL={ // labels + help
+ 'capture.cursor':['Recorded cursor','Desktop keeps your cursor theme. Auto keeps the desktop cursor when Hyprland forces software cursors. Dolly draws its own cursor.'],
  'capture.mode':['Default capture','What Super+Alt+R and quick record use'], 'capture.countdown':['Countdown','Seconds before recording starts (the same key cancels)'],
  'capture.fps':['Frame rate',''], 'capture.responsive':['Keep the desktop responsive while recording','Software recorder only (virtual machines): lighter encoding that leaves more of the CPU to the desktop; raw files are about a tenth larger'], 'capture.keys':['Log shortcuts','For the shortcut overlay. Typed text is kept as timing only, never which keys'], 'capture.replay_seconds':['Instant replay length','Seconds kept in memory'],
  'audio.mode':['Audio','Separate tracks: microphone, system audio, or both'], 'audio.mic_device':['Microphone','"default" follows the default input'], 'audio.system_device':['System audio','"default" follows the default output'],
@@ -1027,17 +1028,56 @@ const SL={ // labels + help
  'sharing.default_target':['Default link target','From ~/.config/dolly/share.json'],
  'storage.folder':['Recordings folder','Empty = Omarchy screen-recording folder/Dolly (or ~/Videos/Dolly)'], 'storage.keep_raw':['Keep raw files after export','Off: raw capture to the trash after a successful export'], 'storage.cleanup_days':['Clean up raw files after (days)','Exported recordings only; 0 = never'] };
 const GT={capture:['Capture','How recordings start'],shortcuts:['Shortcuts','Hotkeys. Change the keys, or leave a field empty to switch one off'],audio:['Audio','Recorded as separate tracks, mixed at export'],camera:['Camera','A bubble of you on the recording; off by default'],look:['Look','How new recordings are framed'],zoom:['Auto-zoom','The camera that follows the action'],privacy:['Privacy',''],export:['Export',''],sharing:['Sharing','Nothing uploads unless you add a target'],storage:['Storage','']};
-const OPTL={'zoom.between':{glide:'Stay zoomed and glide','zoom-out':'Zoom out to the whole screen'},'zoom.motion':{calm:'Calm',normal:'Normal',quick:'Quick'}};
-let SET=null, saveTimer=null, pending={};
+const OPTL={'capture.cursor':{auto:'Auto',desktop:'Desktop',dolly:'Dolly'},'zoom.between':{glide:'Stay zoomed and glide','zoom-out':'Zoom out to the whole screen'},'zoom.motion':{calm:'Calm',normal:'Normal',quick:'Quick'}};
+let SET=null, saveTimer=null, pending={}, settingsSaving=false, settingsRevision=0, shortcutsChanged=false;
 const SC_STATE={active:'Active',off:'Off',pending:'Applies after Set up'};
 function scLabel(s){ const r=(SET.shortcuts||[]).find(x=>x.key===s.key)||{}; const name=String(s.label||s.key).replace(/^Dolly: /,''); const st=r.state==='taken'?`<span class="warn">Not applied: these keys already belong to ${esc((r.others||[]).join(', ')||'something else')}</span>`:(r.state==='active'&&(r.others||[]).length?`<span class="warn">Also used by ${esc(r.others.join(', '))}</span>`:(SC_STATE[r.state]||'')); return [esc(name.charAt(0).toUpperCase()+name.slice(1)), st+(r.default&&r.default!==r.combo?` · default ${esc(r.default)}`:'')] }
 function comboFromEvent(e){ if(['Control','Alt','Shift','Meta','OS','Super'].includes(e.key)) return null; if(!(e.ctrlKey||e.altKey||e.metaKey)) return null; let k=e.code||''; if(/^Key[A-Z]$/.test(k)) k=k.slice(3); else if(/^Digit[0-9]$/.test(k)) k=k.slice(5); else if(/^F[0-9]{1,2}$/.test(k)){} else if(k==='Space') k='SPACE'; else if(k==='Enter') k='RETURN'; else if(/^[a-zA-Z0-9]$/.test(e.key)) k=e.key.toUpperCase(); else return null; return [e.metaKey?'SUPER':'',e.ctrlKey?'CTRL':'',e.altKey?'ALT':'',e.shiftKey?'SHIFT':''].filter(Boolean).concat(k).join(' + ') }
-async function loadSettings(){ SET=await api('/api/settings'); drawSettings(); drawSettingsPreview(); if(APP.section){ const g=APP.section; APP.section=null; gotoSection(g) } }
+async function loadSettings(){
+  if(!settingsSaving&&!saveTimer){
+    const revision=settingsRevision;
+    try{
+      const data=await api('/api/settings');
+      if(data.error) throw new Error(data.error);
+      if(revision===settingsRevision){ SET=data; drawSettings(); drawSettingsPreview() }
+    }catch(e){ toast('Could not load settings: '+e.message) }
+  }
+  if(APP.section){ const g=APP.section; APP.section=null; gotoSection(g) }
+}
 // `dolly settings --section shortcuts` (the panel's Shortcuts button): scroll to that group
 function gotoSection(g){ const el=document.getElementById('g_'+g); if(!el){ APP.section=g; return }
   el.scrollIntoView(); $('#snav').querySelectorAll('div').forEach(x=>x.classList.toggle('on',x.dataset.g===g)) }
-function setVal(k,v){ const [g,n]=k.split('.'); SET.values[g][n]=v; pending[k]=v; clearTimeout(saveTimer); drawSettingsPreview();
-  saveTimer=setTimeout(async()=>{ const r=await api('/api/settings',{updates:pending}); pending={}; if(r.error){ toast(r.error); if(k.startsWith('shortcuts.')) loadSettings(); return } SET.values=r.values; if(k.startsWith('shortcuts.')){ SET.shortcuts=r.shortcuts; SET.set_up=r.set_up; drawSettings() } const sv=document.getElementById('sv_'+k.replace('.','_')); if(sv){ sv.classList.add('on'); setTimeout(()=>sv.classList.remove('on'),1200) } },350) }
+function setSetting(values,k,v){ const [g,n]=k.split('.'); values[g][n]=v }
+function setVal(k,v){
+  setSetting(SET.values,k,v); pending[k]=v; settingsRevision++;
+  clearTimeout(saveTimer); saveTimer=setTimeout(saveSettings,350);
+  drawSettingsPreview();
+}
+async function saveSettings(){
+  saveTimer=null;
+  if(settingsSaving||!Object.keys(pending).length) return;
+  const updates=pending;
+  pending={}; settingsSaving=true;
+  try{
+    const data=await api('/api/settings',{updates});
+    if(data.error) throw new Error(data.error);
+    // A save response predates edits queued while it was in flight.
+    for(const [k,v] of Object.entries(pending)) setSetting(data.values,k,v);
+    SET=data;
+    const keys=Object.keys(updates);
+    shortcutsChanged ||= keys.some(k=>k.startsWith('shortcuts.'));
+    if(shortcutsChanged&&!saveTimer&&!Object.keys(pending).length){ shortcutsChanged=false; drawSettings() }
+    for(const k of keys){
+      const sv=document.getElementById('sv_'+k.replace('.','_'));
+      if(sv&&!(k in pending)){ sv.classList.add('on'); setTimeout(()=>sv.classList.remove('on'),1200) }
+    }
+  }catch(e){ toast('Could not save settings: '+e.message) }
+  finally{
+    settingsSaving=false;
+    if(!saveTimer) saveSettings();
+  }
+}
+function fmtSet(s,v){ if(s.type==='int') return v; if(s.key==='look.background_blur') return Math.round(+v)+' px'; if(s.key==='zoom.level'||s.key==='zoom.max_zoom') return (+v).toFixed(2)+'×'; if(s.key==='zoom.stay_seconds') return (+v).toFixed(1)+' s'; return (+v).toFixed(2) }
 function ctl(s,v){ const id='s_'+s.key.replace('.','_');
   if(s.key==='audio.mic_device'||s.key==='audio.system_device'){ const list=s.key==='audio.mic_device'?(SET.mic_devices||[]):[]; return `<input type="text" id="${id}" value="${esc(v)}" list="${id}_l"><datalist id="${id}_l"><option value="default">${list.map(d=>`<option value="${esc(d.name)}">`).join('')}</datalist>` }
   if(s.key==='sharing.default_target') return `<select id="${id}"><option value="">(share.json default)</option>${(SET.share_targets||[]).map(t=>`<option ${t.name===v?'selected':''}>${esc(t.name)}</option>`).join('')}</select>`;
@@ -1047,7 +1087,6 @@ function ctl(s,v){ const id='s_'+s.key.replace('.','_');
   if(s.type==='color') return `<input type="color" id="${id}" value="${esc(v)}">`;
   if(s.type==='image') return `<div style="display:flex;gap:6px;align-items:center;justify-content:flex-end;flex-wrap:wrap">${v?`<span style="width:64px;height:36px;border:1px solid var(--line);background:center/cover no-repeat url('${imgUrl(v)}')" title="${esc(v)}"></span>`:''}<span class="small" style="max-width:180px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap" title="${esc(v)}">${v?esc(v.split('/').pop()):'none'}</span><button id="${id}">Choose…</button>${v?`<button id="${id}_clr">Clear</button>`:''}</div>`;
   if(s.type==='int'||s.type==='float'){ const st=s.type==='int'?1:(s.max-s.min)/100; return `<input type="range" id="${id}" min="${s.min}" max="${s.max}" step="${st}" value="${v}"><span class="rv" id="${id}_v">${fmtSet(s,v)}</span>` }
-function fmtSet(s,v){ if(s.type==='int') return v; if(s.key==='look.background_blur') return Math.round(+v)+' px'; if(s.key==='zoom.level'||s.key==='zoom.max_zoom') return (+v).toFixed(2)+'×'; if(s.key==='zoom.stay_seconds') return (+v).toFixed(1)+' s'; return (+v).toFixed(2) }
   return `<input type="text" id="${id}" value="${esc(v)}">` }
 function drawSettings(){ const sf=$('#sform'), groups=SET.groups; $('#snav').innerHTML=groups.map(g=>`<div data-g="${g}">${GT[g][0]}</div>`).join('');
   sf.innerHTML=groups.map(g=>{ const rows=SET.schema.filter(s=>s.key.startsWith(g+'.')).map(s=>{ const [gg,n]=s.key.split('.'); const v=SET.values[gg][n]; const lab=s.type==='shortcut'?scLabel(s):(SL[s.key]||[s.key,'']);
@@ -1074,7 +1113,12 @@ function drawSettingsPreview(){ if(!SET) return; const c=$('#spv'), x=c.getConte
   const p=L.padding*W, sw=W-2*p, sh=sw*9/16, sy=(H-sh)/2, r=L.radius*W/1920*1.4;
   x.save(); x.shadowColor=`rgba(0,0,0,${0.75*L.shadow})`; x.shadowBlur=0.035*W; x.shadowOffsetY=0.012*H; rr(x,p,sy,sw,sh,r); x.fillStyle=th.background||'#1a1b26'; x.fill(); x.restore();
   x.save(); rr(x,p,sy,sw,sh,r); x.clip(); if(spvImg&&spvImg.complete&&spvImg.naturalWidth) x.drawImage(spvImg,p,sy,sw,sh); x.restore();
-  const cs=24*1.04*L.cursor_size*W/1920*1.3, cx=p+sw*0.58, cy=sy+sh*0.52; x.save(); x.translate(cx,cy); const s=cs/27; x.beginPath(); [[2,1.5],[2,21],[7,16.5],[10.4,24.6],[13.6,23.2],[10.2,15.4],[17,15.2]].forEach(([a,b],i)=>i?x.lineTo(a*s,b*s):x.moveTo(a*s,b*s)); x.closePath(); x.fillStyle='#121216'; x.strokeStyle='#fff'; x.lineWidth=1.6*s; x.fill(); x.stroke(); x.restore();
+  const cs=24*1.04*L.cursor_size*W/1920*1.3, cx=p+sw*0.58, cy=sy+sh*0.52;
+  if(v.capture.cursor!=='desktop'&&!SET.capture_bakes_cursor){
+    x.save(); x.translate(cx,cy); const s=cs/27;
+    x.beginPath(); [[2,1.5],[2,21],[7,16.5],[10.4,24.6],[13.6,23.2],[10.2,15.4],[17,15.2]].forEach(([a,b],i)=>i?x.lineTo(a*s,b*s):x.moveTo(a*s,b*s));
+    x.closePath(); x.fillStyle='#121216'; x.strokeStyle='#fff'; x.lineWidth=1.6*s; x.fill(); x.stroke(); x.restore();
+  }
   if(L.click_effect==='ripple'){ x.beginPath(); x.arc(cx,cy,cs*0.9,0,7); x.strokeStyle='rgba(255,255,255,.55)'; x.lineWidth=2; x.stroke() }
   if(L.keys_overlay){ x.font=`700 ${18*W/960}px ${getComputedStyle(document.body).fontFamily}`; const txt='Ctrl + S', tw=x.measureText(txt).width+24, ky=L.keys_position==='top'?0.07*H:H-0.17*H; x.fillStyle='rgba(14,14,20,.82)'; rr(x,W/2-tw/2,ky,tw,32,12); x.fill(); x.fillStyle='#f3f4fb'; x.textAlign='center'; x.textBaseline='middle'; x.fillText(txt,W/2,ky+16) }
   const C=v.camera; if(C.mode!=='off'){ const d=Math.min(W,H)*({S:0.16,M:0.22,L:0.30}[C.size]||0.22), bw=C.shape==='rect'?d*4/3:d, m=0.035*Math.min(W,H); const bx=C.corner.includes('left')?m:W-bw-m, by=C.corner.includes('bottom')?H-d-m:m, rad=C.shape==='circle'?d/2:C.shape==='rounded'?d*0.18:d*0.04;
