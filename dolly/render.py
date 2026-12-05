@@ -1310,11 +1310,41 @@ def chunk_bounds(work: list, nw: int) -> list:
     return bounds + [n]
 
 
-def export(project_dir: str | Path, out_path: str | Path | None = None, fmt: str | None = None,
-           quality: str | None = None, progress=None, t_range=None, style_over: dict | None = None,
-           frames_dir: str | Path | None = None, frame_every: int = 0, aspect: str | None = None,
-           notify: bool = False, workers: int | None = None, stats: dict | None = None,
-           settings: bool = True, _chunk: dict | None = None, frame_rate: int | None = None) -> Path:
+def _reserve_export_name(folder: Path, stem: str, ext: str) -> Path:
+    """The default output name, claimed by creating it: two exports of one recording started
+    in the same second (editor and CLI) get `<stem>.<ext>` and `<stem>-2.<ext>`, not one file
+    written by two encoders."""
+    for n in range(1, 1000):
+        p = folder / (f"{stem}.{ext}" if n == 1 else f"{stem}-{n}.{ext}")
+        try:
+            os.close(os.open(p, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644))
+            return p
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"{folder / stem}: no free export name")
+
+
+def export(*args, **kwargs) -> Path:
+    """See _export. An output name it reserved is removed again when the export fails."""
+    reserved: list[Path] = []
+    try:
+        return _export(*args, _reserved=reserved, **kwargs)
+    except BaseException:
+        for p in reserved:
+            try:
+                if p.stat().st_size == 0:
+                    p.unlink()
+            except OSError:
+                pass
+        raise
+
+
+def _export(project_dir: str | Path, out_path: str | Path | None = None, fmt: str | None = None,
+            quality: str | None = None, progress=None, t_range=None, style_over: dict | None = None,
+            frames_dir: str | Path | None = None, frame_every: int = 0, aspect: str | None = None,
+            notify: bool = False, workers: int | None = None, stats: dict | None = None,
+            settings: bool = True, _chunk: dict | None = None, frame_rate: int | None = None,
+            _reserved: list | None = None) -> Path:
     """Render a project. Main frames are split into contiguous chunks rendered by
     forked worker processes (each with its own decoder and x264 encoder), then
     joined with the concat demuxer (no re-encode) and muxed with the audio.
@@ -1368,7 +1398,10 @@ def export(project_dir: str | Path, out_path: str | Path | None = None, fmt: str
     lay = comp.lay
     proj.exports.mkdir(exist_ok=True)
     if out_path is None:
-        out_path = proj.exports / f"{proj.name}-{time.strftime('%H%M%S')}{'' if comp.aspect == '16:9' else '-' + comp.aspect.replace(':', 'x')}.{fmt}"
+        stem = f"{proj.name}-{time.strftime('%H%M%S')}{'' if comp.aspect == '16:9' else '-' + comp.aspect.replace(':', 'x')}"
+        out_path = _reserve_export_name(proj.exports, stem, fmt)
+        if _reserved is not None:
+            _reserved.append(out_path)
     out_path = Path(out_path)
     mp4_path = out_path if fmt == "mp4" else out_path.with_suffix(".tmp.mp4")
     ff = ffmpeg_bin()

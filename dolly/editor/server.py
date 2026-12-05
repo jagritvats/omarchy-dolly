@@ -162,6 +162,15 @@ class Job:
         with self.lock:
             return dict(self.state)
 
+    def claim(self, **kw) -> bool:
+        """Mark a job as running unless one already is, in one step: two requests at once (a
+        double submit, export and share together) must not both start one."""
+        with self.lock:
+            if self.state.get("running"):
+                return False
+            self.state.update(kw, running=True)
+            return True
+
 
 class Editor:
     """One local app: the Library (home), the editor for one recording at a time, and Settings."""
@@ -519,10 +528,9 @@ class Editor:
         return {"segments": segs, "zoom_config": ZoomConfig.from_dict(zc).to_dict()}
 
     def start_job(self, label: str, fn):
-        if self.job.snapshot()["running"]:
+        if not self.job.claim(done=0, total=0, fps=0.0, out=None, error=None, label=label,
+                              result=None, started=time.time()):
             raise RuntimeError("another job is running")
-        self.job.update(running=True, done=0, total=0, fps=0.0, out=None, error=None, label=label,
-                        result=None, started=time.time())
 
         def run():
             try:
@@ -584,7 +592,7 @@ class Editor:
 
     def start_export(self, body: dict):
         from ..ff import parse_export_fps
-        if self.job.snapshot()["running"]:
+        if self.job.snapshot()["running"]:          # early answer; claim() below decides
             raise RuntimeError("an export is already running")
         fmt = body.get("format", "mp4")
         over = {"output": {}}
@@ -593,7 +601,8 @@ class Editor:
             over["output"]["width"] = w
             over["output"]["height"] = int(round(w * 9 / 16 / 2) * 2)
         frame_rate = parse_export_fps(body["fps"]) if body.get("fps") is not None else None
-        self.job.update(running=True, done=0, total=0, fps=0.0, out=None, error=None, started=time.time())
+        if not self.job.claim(done=0, total=0, fps=0.0, out=None, error=None, started=time.time()):
+            raise RuntimeError("an export is already running")
 
         def run():
             try:
@@ -839,6 +848,8 @@ def make_handler(ed: Editor):
                     return self._file(pth, "image/jpeg") if pth else self.send_error(404)
                 if u.path == "/media/library-export":
                     d = _library_dir(q.get("dir", [""])[0])
+                    if not projmod.usable(d):           # a link inside a folder from someone else
+                        return self.send_error(404)
                     return self._file(d / "exports" / Path(q.get("name", [""])[0]).name)
                 if ed.proj is None and u.path != "/api/state" and not u.path.startswith("/media/wallpaper/") and \
                         (u.path.startswith("/api/") or u.path.startswith("/media/")):
@@ -1187,10 +1198,52 @@ def _registry_file() -> Path:
     return runtime_dir() / "editor.json"
 
 
+ATTACH_RETRY_SECONDS = 3.0
+
+
+class EditorBusy(SystemExit):
+    """The editor named in the registry is alive but did not answer (at its connection cap,
+    or stuck). Not a reason to start a second editor on the same recordings."""
+
+    def __init__(self):
+        super().__init__("dolly: the open editor is not answering right now; try again in a moment")
+
+
+def _hold_registry(reg: Path):
+    """Lock the registry entry for as long as this editor runs (the lock goes with the process,
+    crash included). Discovery tells a live editor from a stale entry by this lock, never by
+    whether one HTTP probe got through: a probe can be turned away at the connection cap."""
+    fd = os.open(reg, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_SH)
+    except OSError:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _registry_held(reg: Path) -> bool:
+    """True while the editor that wrote `reg` is still running."""
+    try:
+        fd = os.open(reg, os.O_RDONLY | os.O_NOFOLLOW | os.O_CLOEXEC | os.O_NONBLOCK)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
+    return False
+
+
 def _attach(view: str, pdir: Path | None, section: str | None = None):
     """Reuse the running editor: ask it to show `view` (and `pdir`), return (url, page_open)
     or None when there is no live editor. A navigation the editor refuses (e.g. a recording
-    whose raw video was cleaned up) is an error for the caller, not a reason for a second editor."""
+    whose raw video was cleaned up) is an error for the caller, not a reason for a second editor.
+    Neither is an editor that is alive but does not answer: that raises EditorBusy."""
     import urllib.error
     import urllib.request
     f = _registry_file()
@@ -1207,11 +1260,20 @@ def _attach(view: str, pdir: Path | None, section: str | None = None):
         with urllib.request.urlopen(req, timeout=timeout) as r:
             return json.loads(r.read() or b"{}")
 
-    try:
-        call("/api/app")
-    except (OSError, ValueError, urllib.error.URLError):
-        f.unlink(missing_ok=True)                  # a stale entry (editor exited or crashed)
-        return None
+    deadline = time.monotonic() + ATTACH_RETRY_SECONDS
+    while True:
+        try:
+            call("/api/app")
+            break
+        except urllib.error.HTTPError:
+            raise EditorBusy() from None           # it answered, but not as the editor we registered
+        except (OSError, ValueError):
+            if not _registry_held(f):
+                f.unlink(missing_ok=True)          # a stale entry (editor exited or crashed)
+                return None
+            if time.monotonic() >= deadline:
+                raise EditorBusy() from None
+            time.sleep(0.25)                       # alive but turned us away: its slots free up quickly
     try:
         st = call("/api/navigate", {"view": view, "dir": str(pdir) if pdir else None, "section": section},
                   timeout=120)
@@ -1221,8 +1283,11 @@ def _attach(view: str, pdir: Path | None, section: str | None = None):
         except ValueError:
             msg = str(e)
         raise SystemExit(f"dolly: {msg}") from None
-    except (OSError, ValueError, urllib.error.URLError):
-        return None
+    except (OSError, ValueError):
+        if not _registry_held(f):
+            f.unlink(missing_ok=True)              # it exited between the two calls
+            return None
+        raise EditorBusy() from None
     def open_url() -> str | None:
         code = call("/api/launch-code", {"window_mode": _window_mode()})["code"]
         return f"{base}/?k={code}#{st['view']}" if code else None
@@ -1318,14 +1383,22 @@ def _reuse_editor(pdir: Path | None, open_browser: bool, view: str, section: str
             else:
                 focus_window(wins[0]["address"])
         else:
+            import urllib.error
             try:
                 new_url = open_url()
-                if new_url:
-                    launch(new_url)
-            except (OSError, ValueError, KeyError):
-                # An editor from before 0.7.2 may still be running across an update.
+            except urllib.error.HTTPError as e:
+                if e.code != 404:
+                    raise EditorBusy() from None
+                # An editor from before 0.7.2 (no launch codes) may still be running across an update.
                 _retire_running_editor()
                 return False
+            except (OSError, ValueError, KeyError):
+                if _registry_held(_registry_file()):
+                    raise EditorBusy() from None   # alive: never a second editor on the same recordings
+                _registry_file().unlink(missing_ok=True)
+                return False
+            if new_url:
+                launch(new_url)
     print(url, flush=True)
     return True
 
@@ -1346,9 +1419,11 @@ def serve(pdir: Path | None, port: int = 0, open_browser: bool = True, view: str
         ed.start_preview()
         httpd = EditorHTTPServer(("127.0.0.1", port), make_handler(ed))
         base = f"http://127.0.0.1:{httpd.server_address[1]}"
+        held = None
         try:
             atomic_write_json(reg, {"pid": os.getpid(), "port": httpd.server_address[1], "token": ed.token},
                               durable=False, private=True)
+            held = _hold_registry(reg)       # before editor.lock is let go: discovery sees it held
         except OSError:
             reg = None
         _drop_url_file(pdir)
@@ -1374,6 +1449,9 @@ def serve(pdir: Path | None, port: int = 0, open_browser: bool = True, view: str
                 reg.unlink()
         except (OSError, ValueError):
             pass
+        if held is not None:
+            os.close(held)
+        httpd.server_close()
 
 
 def _drop_url_file(pdir) -> None:

@@ -286,6 +286,62 @@ def state_path() -> Path:
     return runtime_dir() / STATE
 
 
+def _runtime_lock(name: str, wait: bool = True):
+    return fsutil.runtime_lock(name, wait)
+
+
+def _state_lock():
+    """Held around every change to the state file, so a pause, a mute, the countdown's "go"
+    and a stop never write over each other (or bring back the file of a stopped take)."""
+    return _runtime_lock("state.lock")
+
+
+def _update_state(pdir: Path, **changes) -> dict | None:
+    """Change fields of the take recording into `pdir`; None (nothing written) when the state
+    file is gone or belongs to another take."""
+    with _state_lock():
+        st = load_state_any()
+        if not st or st.get("dir") != str(pdir):
+            return None
+        st.update(changes)
+        fsutil.atomic_write_json(state_path(), st, durable=False)
+        return st
+
+
+def _stopping(st: dict | None) -> bool:
+    """Another Dolly process is already stopping (or recovering) this take."""
+    owner = (st or {}).get("stopping")
+    return bool(owner) and owner != os.getpid() and _alive(owner)
+
+
+def _claim_stop(st: dict) -> dict | None:
+    """Mark the take as being stopped by this process, so a second stop (hotkey + bar), the
+    watchdog, `dolly recover` or a cancel does not finalize or delete it at the same time.
+    None when the state is gone, belongs to another take, or someone else holds the claim."""
+    with _state_lock():
+        cur = load_state_any()
+        if not cur or cur.get("dir") != st.get("dir") or _stopping(cur):
+            return None
+        cur["stopping"] = os.getpid()
+        fsutil.atomic_write_json(state_path(), cur, durable=False)
+        return cur
+
+
+def new_recording_dir(root: Path, stamp: str | None = None) -> Path:
+    """A folder for one take that no other take uses: two takes started within the same
+    second get `<stamp>`, `<stamp>-2`, ... (the library reads the first 19 characters)."""
+    stamp = stamp or time.strftime("%Y-%m-%d_%H-%M-%S")
+    root.mkdir(parents=True, exist_ok=True)
+    for n in range(1, 1000):
+        pdir = root / (stamp if n == 1 else f"{stamp}-{n}")
+        try:
+            pdir.mkdir()
+            return pdir
+        except FileExistsError:
+            continue
+    raise FileExistsError(f"{root / stamp}: no free folder name")
+
+
 def load_state_any() -> dict | None:
     """The state file even if the recorder already died (watchdog stop)."""
     try:
@@ -691,21 +747,31 @@ def start(a):
     its index. Window mode records the monitor and follows the picked window."""
     from . import health
     t_invoke = float(os.environ.get("DOLLY_T0") or time.time())
-    if read_state():
-        notify(t("notify.alreadyRecording"), t("notify.alreadyRecordingBody"), urgency="normal", timeout=5000)
-        raise SystemExit("dolly: already recording; use `dolly stop` (or the record hotkey / bar timer)")
-    if health.get_phase().get("phase") in ("picking", "starting", "finalizing"):
-        raise SystemExit("dolly: a recording is starting or being saved; check the Dolly bar button")
-    _recover_stale()
-    health.heal(key_repeat=False)            # whatever an earlier, killed recording left changed on the desktop
-    health.set_phase("starting")
-    with ExitStack() as ui:
+    starting = "dolly: a recording is starting or being saved; check the Dolly bar button"
+    with ExitStack() as owner:
+        # Claim the start before looking: two starts at once (hotkey + bar, two agents) must
+        # not both pass the checks below and spawn two recorders that share one state file.
+        # The claim is held until this take's state file is written (or the start gave up);
+        # from then on read_state() is what keeps the next start out.
         try:
-            _start_capture(a, t_invoke, ui)
-        finally:
-            phase = health.get_phase()
-            if phase.get("pid") == os.getpid() and phase.get("phase") in ("picking", "starting"):
-                health.set_phase("idle")
+            owner.enter_context(_runtime_lock("start.lock", wait=False))
+        except BlockingIOError:
+            raise SystemExit(starting) from None
+        if read_state():
+            notify(t("notify.alreadyRecording"), t("notify.alreadyRecordingBody"), urgency="normal", timeout=5000)
+            raise SystemExit("dolly: already recording; use `dolly stop` (or the record hotkey / bar timer)")
+        if health.get_phase().get("phase") in ("picking", "starting", "finalizing"):
+            raise SystemExit(starting)
+        _recover_stale()
+        health.heal(key_repeat=False)            # whatever an earlier, killed recording left changed on the desktop
+        health.set_phase("starting")
+        with ExitStack() as ui:
+            try:
+                _start_capture(a, t_invoke, ui)
+            finally:
+                phase = health.get_phase()
+                if phase.get("pid") == os.getpid() and phase.get("phase") in ("picking", "starting"):
+                    health.set_phase("idle")
 
 
 def _start_capture(a, t_invoke: float, ui: ExitStack):
@@ -766,9 +832,8 @@ def _start_capture(a, t_invoke: float, ui: ExitStack):
     if a.mode == "window":
         target_addr, tgt = follow_window(tgt, getattr(a, "window_address", None))
     region, scale, monitor = tgt.region, tgt.scale, tgt.monitor
-    pdir = root / time.strftime("%Y-%m-%d_%H-%M-%S")
     try:
-        pdir.mkdir(parents=True, exist_ok=True)
+        pdir = new_recording_dir(root)      # never a folder another take is writing into
     except OSError as e:                     # the folder changed under us since the check above
         health.set_phase("idle")
         _notify_cannot_record(root, e.strerror or str(e))
@@ -904,7 +969,8 @@ def _start_capture(a, t_invoke: float, ui: ExitStack):
           "track_pids": [tr["pid"] for tr in live_tracks], "bubble_pid": bubble.pid if bubble else None,
           "region": region, "paused_total": 0.0, "paused_at": None, "dnd_prev": dnd_prev, "muted": False,
           "preroll": bool(n_count), "awake": awake}
-    fsutil.atomic_write_json(state_path(), st, durable=False)
+    with _state_lock():
+        fsutil.atomic_write_json(state_path(), st, durable=False)
     health.watch_recorder(proc.pid)          # if the recorder (or Dolly) is killed, the desktop is still put back
     if n_count:
         def close_preview():
@@ -919,7 +985,8 @@ def _start_capture(a, t_invoke: float, ui: ExitStack):
             _end_process(proc.pid, signal.SIGINT, 3.0)
             proc.poll()
             audiomod.stop_tracks(tracks)
-            state_path().unlink(missing_ok=True)
+            with _state_lock():
+                state_path().unlink(missing_ok=True)
             undo_setup()
             log.close()
             if isinstance(ex, Cancelled):
@@ -937,8 +1004,8 @@ def _start_capture(a, t_invoke: float, ui: ExitStack):
     # ---- "go": the take starts here
     go_wall, go_mono = time.time(), time.monotonic()
     if n_count:
-        st.update({"started": go_wall, "preroll": False, "bubble_pid": bubble.pid if bubble else None})
-        fsutil.atomic_write_json(state_path(), st, durable=False)
+        st = _update_state(pdir, started=go_wall, preroll=False,
+                           bubble_pid=bubble.pid if bubble else None) or st
     from .guards import set_recording
     set_recording(proc.pid)                 # menu guard file (no Python on menu open)
     health.set_phase("recording", dir=str(pdir), pid=proc.pid)
@@ -948,8 +1015,7 @@ def _start_capture(a, t_invoke: float, ui: ExitStack):
         toasts_go = _toast_count()
         if cam_mode == "edit":
             start_camera()                  # the preview had the camera until now
-            st["webcam_pid"] = cam_proc.pid if cam_proc else None
-            fsutil.atomic_write_json(state_path(), st, durable=False)
+            _update_state(pdir, webcam_pid=cam_proc.pid if cam_proc else None)
         meta.update({"started": go_wall, "go_wall": go_wall, "go_mono": go_mono, "toasts_at_go": toasts_go,
                      "live_bubble": bool(bubble), "audio_warnings": warn, "webcam_clock": cam_clock,
                      "webcam": bool(cam_proc), "webcam_launch_mono": cam_launch})
@@ -1025,13 +1091,16 @@ def terminal_classes() -> list[str]:
 
 def _recover_stale():
     """A state file whose recorder is gone (crash, reboot): finalize what was captured."""
-    try:
-        st = json.loads(state_path().read_text())
-    except (OSError, ValueError):
+    if not state_path().exists():
         return
-    if st.get("recorder_pid") and _alive(st["recorder_pid"]):
-        return
-    state_path().unlink(missing_ok=True)
+    with _state_lock():
+        try:
+            st = json.loads(state_path().read_text())
+        except (OSError, ValueError):
+            return
+        if (st.get("recorder_pid") and _alive(st["recorder_pid"])) or _stopping(st):
+            return                                    # still recording, or being stopped right now
+        state_path().unlink(missing_ok=True)          # only one caller recovers it
     from .guards import set_recording
     from .health import awake_end, dnd_end
     set_recording(None)
@@ -1070,7 +1139,7 @@ def _counting_down(st: dict | None) -> bool:
 def _live_state() -> dict | None:
     """The state of a take that has started (None while idle or still counting down)."""
     st = read_state()
-    return None if _counting_down(st) else st
+    return None if _counting_down(st) or _stopping(st) else st
 
 
 def _clock(seconds: float) -> str:
@@ -1128,6 +1197,12 @@ def stop(_a=None, defer: bool | None = None):
         if not reason:             # nothing of the take exists yet: stopping the countdown is a cancel
             cancel(_a)
         return                     # (a watchdog's stop: the countdown notices a dead recorder itself)
+    claimed = _claim_stop(st)
+    if not claimed:
+        if not reason:
+            print("dolly: this recording is already being stopped", file=sys.stderr)
+        return
+    st = claimed
     pdir = Path(st["dir"])
     stopped_at = time.time()
     health.set_phase("finalizing", dir=str(pdir))
@@ -1178,7 +1253,10 @@ def stop(_a=None, defer: bool | None = None):
         os.kill(st["bubble_pid"], signal.SIGTERM)
     if _alive(st.get("logger_pid", 0)):
         os.kill(st["logger_pid"], signal.SIGKILL)
-    state_path().unlink(missing_ok=True)
+    with _state_lock():
+        cur = load_state_any()
+        if not cur or cur.get("dir") == st.get("dir"):      # never the file of a take started since
+            state_path().unlink(missing_ok=True)
     t_recorder = time.monotonic()
     from .guards import set_recording
     set_recording(None)
@@ -1276,11 +1354,18 @@ def cancel(_a=None):
     if not st:
         print("nothing to cancel: not recording")
         return
+    st = _claim_stop(st)
+    if not st:                                   # being stopped and saved: never delete it now
+        print("nothing to cancel: the recording is already being stopped")
+        return
     for p in [st.get("logger_pid"), st.get("recorder_pid"), st.get("webcam_pid"), st.get("bubble_pid"),
               *(st.get("track_pids") or [])]:
         if p and _alive(p):
             os.kill(p, signal.SIGTERM)
-    state_path().unlink(missing_ok=True)
+    with _state_lock():
+        cur = load_state_any()
+        if not cur or cur.get("dir") == st.get("dir"):      # never the file of a take started since
+            state_path().unlink(missing_ok=True)
     from .guards import set_recording
     set_recording(None)
     from .solid import restore as solid_restore
@@ -1384,15 +1469,21 @@ def pause(_a=None):
         print("cannot pause: this recording uses wf-recorder, and pausing needs gpu-screen-recorder",
               file=sys.stderr)
         raise SystemExit(2)
-    _signal(st, signal.SIGUSR2)
+    with _state_lock():                   # two quick presses: each toggles from the other's result
+        st = _live_state()
+        if not st:
+            _nothing_to_act_on("not recording", "notify.nothingToPause")
+        _signal(st, signal.SIGUSR2)
+        if st.get("paused_at"):
+            st["paused_total"] = float(st.get("paused_total", 0)) + time.time() - st["paused_at"]
+            st["paused_at"] = None
+        else:
+            st["paused_at"] = time.time()
+        fsutil.atomic_write_json(state_path(), st, durable=False)
     if st.get("paused_at"):
-        st["paused_total"] = float(st.get("paused_total", 0)) + time.time() - st["paused_at"]
-        st["paused_at"] = None
-        notify(t("notify.resumed"), "", timeout=1200)
-    else:
-        st["paused_at"] = time.time()
         notify(t("notify.paused"), t("notify.pausedBody", "Super+Alt+P"), timeout=2000)
-    fsutil.atomic_write_json(state_path(), st, durable=False)
+    else:
+        notify(t("notify.resumed"), "", timeout=1200)
     shell_refresh()
     print(f"paused at {_clock(elapsed(st))}" if st.get("paused_at") else f"resumed at {_clock(elapsed(st))}")
 
@@ -1403,10 +1494,14 @@ def mute(_a=None):
     st = _live_state()
     if not st:
         _nothing_to_act_on("not recording", "notify.nothingToMute")
-    if st.get("logger_pid") and _alive(st["logger_pid"]):
-        os.kill(st["logger_pid"], signal.SIGRTMIN + 1)
-    st["muted"] = not st.get("muted", False)
-    fsutil.atomic_write_json(state_path(), st, durable=False)
+    with _state_lock():
+        st = _live_state()
+        if not st:
+            _nothing_to_act_on("not recording", "notify.nothingToMute")
+        if st.get("logger_pid") and _alive(st["logger_pid"]):
+            os.kill(st["logger_pid"], signal.SIGRTMIN + 1)
+        st["muted"] = not st.get("muted", False)
+        fsutil.atomic_write_json(state_path(), st, durable=False)
     notify(t("notify.micMuted") if st["muted"] else t("notify.micOn"), "", timeout=1200)
     shell_refresh()
     print("microphone muted" if st["muted"] else "microphone on")
@@ -1531,14 +1626,24 @@ def _repair_raw(pdir: Path) -> bool:
     """A recorder that was killed leaves a video without its length and its seek index.
     Rewrite the container (a stream copy; the original is kept as *.damaged) so the toast,
     the library, the editor and the export all see a normal file. True when rewritten."""
+    with fsutil.folder_lock(pdir, "repair"):      # a second recover waits, then finds it repaired
+        return _repair_raw_locked(pdir)
+
+
+def _repair_raw_locked(pdir: Path) -> bool:
     raw = projmod.Project(pdir).raw
+    if not raw.exists():
+        return False
     if video_info(raw).get("duration"):
         return False
     from .ff import ffmpeg_bin
-    fixed = pdir / "raw.recovered.mkv"
+    import tempfile
+    fd, name = tempfile.mkstemp(prefix="raw.recovered.", suffix=".mkv", dir=pdir)   # never a shared temp name
+    os.close(fd)
+    fixed = Path(name)
     # no timeout: a stream copy of the whole recording, its time grows with its length
     subprocess.run([ffmpeg_bin(), "-v", "error", "-y", "-err_detect", "ignore_err", "-i", str(raw),
-                    "-c", "copy", str(fixed)], capture_output=True)
+                    "-c", "copy", "-f", "matroska", str(fixed)], capture_output=True)
     if fixed.exists() and video_info(fixed).get("duration"):
         raw.rename(raw.with_suffix(raw.suffix + ".damaged"))
         fixed.rename(pdir / "raw.mkv")

@@ -81,7 +81,8 @@ def poster(pdir: Path, refresh: bool = False, duration: float | None = None) -> 
         return out
     src = projmod.Project(pdir).raw
     if not src.exists():
-        exps = sorted((pdir / "exports").glob("*.mp4"), key=lambda p: p.stat().st_mtime) if (pdir / "exports").is_dir() else []
+        exps = sorted((p for p in (pdir / "exports").glob("*.mp4") if p.stat().st_size > 0),
+                      key=lambda p: p.stat().st_mtime) if (pdir / "exports").is_dir() else []
         src = exps[-1] if exps else None
     if not src:
         return None
@@ -143,7 +144,8 @@ def entry(d: Path, with_poster: bool = True) -> dict | None:
     exports = []
     if (d / "exports").is_dir():
         for f in sorted((d / "exports").iterdir(), key=lambda p: p.stat().st_mtime, reverse=True):
-            if f.suffix.lower() in VIDEO_EXT and ".tmp" not in f.name:
+            # an empty file is the name an export in progress has claimed (render._reserve_export_name)
+            if f.suffix.lower() in VIDEO_EXT and ".tmp" not in f.name and f.stat().st_size > 0:
                 exports.append({"name": f.name, "path": str(f), "bytes": f.stat().st_size,
                                 "vertical": "-9x16" in f.name or "-shorts" in f.name or "vertical" in f.name,
                                 "square": "-1x1" in f.name, "gif": f.suffix.lower() == ".gif"})

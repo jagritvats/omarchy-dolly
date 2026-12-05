@@ -84,9 +84,16 @@ def _save(d: dict):
     if not d:
         p.unlink(missing_ok=True)
         return
-    tmp = p.with_suffix(".tmp")
-    tmp.write_text(json.dumps(d))
-    tmp.replace(p)
+    from . import fsutil
+    fsutil.atomic_write_json(p, d, durable=False, private=True)     # its own temp name
+
+
+def _ledger_lock():
+    """The logger makes each new window solid in its own thread: two windows opening together
+    (an app and its dialog) must not each write the ledger from the same old copy, or a window
+    Dolly made opaque is forgotten and never put back."""
+    from . import fsutil
+    return fsutil.locked(_ledger().with_name("solid.lock"))
 
 
 def make_solid(addresses=None) -> int:
@@ -99,30 +106,32 @@ def make_solid(addresses=None) -> int:
         except ValueError:
             clients = []
         addresses = [c.get("address") for c in clients if c.get("mapped", True)]
-    led = _load()
-    n = 0
-    for a in addresses:
-        if not a:
-            continue
-        a = a if a.startswith("0x") else "0x" + a
-        if a in led:
-            continue
-        prior = _get(a)
-        if prior == "true":
-            continue            # already opaque by the user's choice: leave it alone
-        if _set(a, "true"):
-            led[a] = prior
-            n += 1
-    _save(led)
+    with _ledger_lock():
+        led = _load()
+        n = 0
+        for a in addresses:
+            if not a:
+                continue
+            a = a if a.startswith("0x") else "0x" + a
+            if a in led:
+                continue
+            prior = _get(a)
+            if prior == "true":
+                continue            # already opaque by the user's choice: leave it alone
+            if _set(a, "true"):
+                led[a] = prior
+                n += 1
+        _save(led)
     return n
 
 
 def restore() -> int:
     """Put every window Dolly touched back (closed windows are simply skipped)."""
-    led = _load()
-    n = 0
-    for a, prior in led.items():
-        if _set(a, "unset") or _set(a, prior):
-            n += 1
-    _save({})
+    with _ledger_lock():
+        led = _load()
+        n = 0
+        for a, prior in led.items():
+            if _set(a, "unset") or _set(a, prior):
+                n += 1
+        _save({})
     return n

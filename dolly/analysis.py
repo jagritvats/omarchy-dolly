@@ -61,7 +61,9 @@ def set_pending(pdir, new_project: bool, aoi: bool = True) -> None:
 def _locked(pdir, wait: float | None = None):
     """Hold the folder's analysis lock. wait=None blocks; a number gives up after that many
     seconds (yields False). Released when the block ends or the process dies."""
-    f = open(Path(pdir) / LOCK, "a+")
+    # never through a link: a recording folder may come from someone else
+    f = os.fdopen(os.open(Path(pdir) / LOCK, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW | os.O_CLOEXEC,
+                          0o600), "a+")
     got = False
     try:
         if wait is None:
@@ -90,8 +92,11 @@ def running(pdir) -> bool:
     """Somebody (the background job, an export waiting in ensure) is analysing this folder now."""
     if pending(pdir) is None:
         return False
-    with _locked(pdir, wait=0.0) as got:
-        return not got
+    try:
+        with _locked(pdir, wait=0.0) as got:
+            return not got
+    except OSError:                         # no lock file can be made there (or it is a link)
+        return False
 
 
 def _log(pdir, msg: str):
@@ -214,7 +219,7 @@ def unfinished(root: Path | None = None) -> list[Path]:
     out = []
     if root.is_dir():
         for d in sorted(root.iterdir()):
-            if d.is_dir() and mark_path(d).exists() and (d / "events.json").exists() and not running(d):
+            if d.is_dir() and mark_path(d).exists() and (d / "events.json").exists() and projmod.usable(d)                     and not running(d):
                 out.append(d)
     return out
 

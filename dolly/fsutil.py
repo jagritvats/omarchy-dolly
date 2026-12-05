@@ -16,6 +16,7 @@ rewritten while Dolly runs; a crash, power loss or full disk in the middle of a 
 """
 from __future__ import annotations
 
+import contextlib
 import json
 import os
 import stat
@@ -25,6 +26,36 @@ from pathlib import Path
 
 _UMASK = os.umask(0)
 os.umask(_UMASK)
+
+
+@contextlib.contextmanager
+def locked(path: str | Path, wait: bool = True):
+    """Hold an flock on `path` (created 0600, never through a link). It goes with the
+    process, crash included, and no child process inherits it. wait=False raises
+    BlockingIOError when someone else holds it."""
+    import fcntl
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX if wait else fcntl.LOCK_EX | fcntl.LOCK_NB)
+        yield
+    finally:
+        os.close(fd)
+
+
+def runtime_lock(name: str, wait: bool = True):
+    """locked() on a file in Dolly's private runtime folder."""
+    from .logger import runtime_dir
+    return locked(runtime_dir() / name, wait)
+
+
+def folder_lock(folder: str | Path, kind: str, wait: bool = True):
+    """A lock for one recording folder that writes nothing into it (the folder may come
+    from someone else): kept in the runtime folder, named after the folder's real path."""
+    import hashlib
+    from .logger import runtime_dir
+    key = hashlib.sha256(str(Path(folder).resolve()).encode()).hexdigest()[:24]
+    d = private_dir(runtime_dir() / "locks")
+    return locked(d / f"{kind}-{key}.lock", wait)
 
 
 def private_dir(path: str | Path) -> Path:

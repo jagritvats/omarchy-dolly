@@ -13,6 +13,22 @@
 - Save Settings slider changes when moving between Settings, Library and the editor.
 - Bound the local editor's concurrent connections and the time it spends reading
   each request's headers.
+- Opening the editor while the running one is busy (for example at its connection
+  limit) no longer starts a second editor on the same recordings. Dolly tells a
+  running editor from a stale entry by a lock that the editor holds while it runs.
+- Starting a recording twice at once (hotkey and bar together, or two scripts) records
+  once. Each take gets its own folder, and stop, pause and mute no longer write over
+  each other's state.
+- Stopping a take twice (hotkey and bar, or a watchdog stop while `dolly recover`
+  runs) saves it once, and a cancel no longer deletes a take that is being saved.
+- Starting instant replay twice at once starts one buffer. Before, a second buffer
+  could run with no bar indicator and block later recordings.
+- Windows that open together while Glassy is on are all made see-through again after
+  the take.
+- Exports and share exports started together get their own files, and share history
+  keeps every entry. The editor starts one export when asked twice at once.
+- `dolly recover` and the library's export links skip recording folders that contain
+  symbolic links.
 
 ## 0.9.1 (2026-11-30)
 

@@ -55,6 +55,18 @@ def replay_state() -> dict | None:
 
 
 def start(a):
+    # Two starts at once (a double click on the panel toggle, the panel and the menu) must not
+    # both pass the check below: the first buffer would keep running with no state file, and
+    # every later recording would take it for another app's recorder.
+    try:
+        with fsutil.runtime_lock("replay-start.lock", wait=False):
+            return _start(a)
+    except BlockingIOError:
+        print("replay buffer is already starting", file=sys.stderr)
+        return
+
+
+def _start(a):
     if replay_state():
         print("replay buffer already running", file=sys.stderr)
         return
@@ -143,13 +155,14 @@ def save(a):
     save_mono = time.monotonic()
     sig = signal.SIGUSR1 if not last else signal.SIGRTMIN + RT_OFFSETS[last]
     os.kill(st["recorder_pid"], sig)
-    os.kill(st["logger_pid"], signal.SIGUSR1)  # dump the event ring
+    if _alive(st.get("logger_pid", 0)):
+        os.kill(st["logger_pid"], signal.SIGUSR1)  # dump the event ring (the default action of SIGUSR1 kills)
     clip = _wait_new_file(Path(st["outdir"]), wall0)
     if not clip:
         notify(t("notify.replaySaveFailed"), "gpu-screen-recorder wrote no file", urgency="critical")
         raise SystemExit(1)
-    pdir = projmod.videos_root() / time.strftime("%Y-%m-%d_%H-%M-%S-replay")
-    pdir.mkdir(parents=True)
+    from .capture import new_recording_dir
+    pdir = new_recording_dir(projmod.videos_root(), time.strftime("%Y-%m-%d_%H-%M-%S-replay"))
     shutil.move(str(clip), pdir / "raw.mp4")
     from .capture import finalize, video_info
     dur = video_info(pdir / "raw.mp4")["duration"]

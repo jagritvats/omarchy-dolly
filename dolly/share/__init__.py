@@ -55,11 +55,19 @@ def _save_history(project_dir, items):
                              private=True)
 
 
+def _history_lock(project_dir):
+    """The editor serves requests on threads, and the CLI or a notification action can share at
+    the same time: each change to shares.json reads and writes it under this lock, or one
+    entry (a public link that "delete remote copy" needs) is lost."""
+    return fsutil.folder_lock(project_dir, "shares")
+
+
 def record(project_dir, entry: dict) -> dict:
     entry = {"id": secrets.token_hex(4), "time": time.time(), "project": Path(project_dir).name, **entry}
-    items = history(project_dir)
-    items.append(entry)
-    _save_history(project_dir, items)
+    with _history_lock(project_dir):
+        items = history(project_dir)
+        items.append(entry)
+        _save_history(project_dir, items)
     with os.fdopen(_private(_global_log(), os.O_APPEND), "a") as g:
         g.write(json.dumps({**entry, "project_dir": str(project_dir)}) + "\n")
     return entry
@@ -111,13 +119,27 @@ def render_master(project_dir, p: dict, progress=None) -> Path:
         if time.time() - old.stat().st_mtime > 86400:
             old.unlink(missing_ok=True)
     over = {"output": {"width": p["width"], "height": p["height"], "fps": p["fps"]}}
-    export(project_dir, f.with_suffix(".part.mp4"), "mp4", "master", progress=progress, style_over=over,
-           aspect=p["aspect"])
-    f.with_suffix(".part.mp4").replace(f)
+    import tempfile
+    fd, name = tempfile.mkstemp(prefix=f"{f.stem}.", suffix=".part.mp4", dir=cache)   # its own temp name
+    os.close(fd)
+    part = Path(name)
+    try:
+        export(project_dir, part, "mp4", "master", progress=progress, style_over=over, aspect=p["aspect"])
+        part.replace(f)
+    finally:
+        part.unlink(missing_ok=True)
     return f
 
 
 def share_preset(project_dir, preset_id: str, progress=None, log=print) -> dict:
+    # One export of a folder at a time (the editor's share sheet and `dolly share export`
+    # together): the second waits, then reuses the cached master, instead of both encoding
+    # into the same output file.
+    with fsutil.folder_lock(project_dir, "share-export"):
+        return _share_preset(project_dir, preset_id, progress, log)
+
+
+def _share_preset(project_dir, preset_id: str, progress=None, log=print) -> dict:
     p = presets.get(preset_id)
     proj = projmod.Project(project_dir)
     master = render_master(project_dir, p, progress)
@@ -200,8 +222,13 @@ def delete_remote(project_dir, share_id: str) -> dict:
     if e["target"] not in cfg["targets"]:
         raise config.ConfigError(f"target '{e['target']}' is no longer configured")
     targets.make(e["target"], cfg["targets"][e["target"]]).delete(e.get("remote_ref") or {})
-    e["deleted"] = time.time()
-    _save_history(project_dir, items)
+    with _history_lock(project_dir):            # re-read: entries may have been added meanwhile
+        items = history(project_dir)
+        for x in items:
+            if x.get("id") == share_id:
+                x["deleted"] = time.time()
+                e = x
+        _save_history(project_dir, items)
     return e
 
 
