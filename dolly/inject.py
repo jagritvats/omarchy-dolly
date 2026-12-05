@@ -246,7 +246,8 @@ class Desktop:
         import signal
         from .capture import read_state
         st = read_state() or {}
-        if st.get("logger_pid"):
+        from .health import pid_alive
+        if st.get("logger_pid") and pid_alive(st["logger_pid"]):     # SIGUSR1 would kill anything else
             os.kill(st["logger_pid"], signal.SIGUSR1)
 
     # ---------------------------------------------------------- workspaces

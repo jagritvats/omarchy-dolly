@@ -305,3 +305,57 @@ def test_recover_skips_a_folder_with_a_planted_lock_link(home, tmp_path):
     (pdir / analysis.LOCK).symlink_to(victim)
     assert analysis.unfinished(root) == [] and not victim.exists()
     assert analysis.running(pdir) is False and not victim.exists()
+
+
+# ------------------------------------------------------------------ the shared input bridge
+def test_a_take_ending_leaves_the_bridge_to_instant_replay(home, monkeypatch):
+    """A recording made while instant replay runs used to switch the bridge off at its end
+    (and heal() at its start), so replays saved afterwards had no clicks or keys."""
+    import fcntl
+    import os
+    from dolly import health, logger
+    calls = []
+    monkeypatch.setattr(logger, "hypr_eval", lambda code: (calls.append(code), (True, ""))[1])
+    f = logger.runtime_dir() / "input.jsonl"
+    f.write_text("")
+    replay_logger = os.open(logger.runtime_dir() / logger.BRIDGE_USERS, os.O_RDWR | os.O_CREAT, 0o600)
+    fcntl.flock(replay_logger, fcntl.LOCK_SH)        # instant replay's logger follows the bridge
+    try:
+        take = logger.Logger.__new__(logger.Logger)
+        take._bridge_fd = os.open(logger.runtime_dir() / logger.BRIDGE_USERS, os.O_RDWR)
+        fcntl.flock(take._bridge_fd, fcntl.LOCK_SH)
+        take.stop_lua_bridge()
+        assert calls == [] and f.exists()
+        health.heal(key_repeat=False)
+        assert f.exists()
+    finally:
+        os.close(replay_logger)
+    logger.Logger.__new__(logger.Logger).stop_lua_bridge()   # the last one out switches it off
+    assert calls and not f.exists()
+
+
+# ------------------------------------------------------------------ PIDs reused by another program
+def test_a_pid_now_used_by_another_program_is_never_signalled(home):
+    import os
+    import subprocess as sp
+    from dolly import health
+    p = sp.Popen([sys.executable, "-c", "import time; time.sleep(30)"])
+    try:
+        st = health.stamp_pids({"recorder_pid": p.pid, "logger_pid": p.pid, "track_pids": [p.pid],
+                                "dir": "/videos/take"})
+        assert health.scrub_pids(dict(st))["recorder_pid"] == p.pid      # the same process: kept
+        st["pid_starts"][str(p.pid)] -= 1                                 # as if the number were reused
+        C.state_path().write_text(json.dumps(st))
+        got = C.load_state_any()
+        assert got["recorder_pid"] is None and got["logger_pid"] is None and got["track_pids"] == []
+        assert C.read_state() is None and C._live_state() is None
+        ph = health.stamp_pids({"phase": "countdown", "pid": p.pid})
+        ph["pid_starts"][str(p.pid)] -= 1
+        (C.runtime_dir() / "phase.json").write_text(json.dumps(ph))
+        assert health.get_phase() == {"phase": "idle"}
+        C.cancel()                                                         # nothing to kill
+        assert p.poll() is None
+    finally:
+        p.kill()
+        p.wait()
+    assert health.scrub_pids({"recorder_pid": os.getpid()})["recorder_pid"] == os.getpid()   # old files

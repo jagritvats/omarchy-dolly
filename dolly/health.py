@@ -374,18 +374,20 @@ def heal(key_repeat: bool = True) -> list[str]:
                 done.append("switched key repeat back on")
         except Exception:
             _dlog.swallowed()
-    if shutil.which("hyprctl") and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
-        try:                                 # a logger that was killed leaves its input bridge listening
-            subprocess.run(["hyprctl", "eval", "if dolly_input_stop then dolly_input_stop() end"],
-                           capture_output=True, timeout=2)
+    from .logger import bridge_in_use, drop_bridge_file
+    # a logger that was killed leaves its input bridge listening, and its file of raw key codes.
+    # A logger still following the bridge (instant replay in the background) keeps both.
+    if not bridge_in_use():
+        if shutil.which("hyprctl") and os.environ.get("HYPRLAND_INSTANCE_SIGNATURE"):
+            try:
+                subprocess.run(["hyprctl", "eval", "if dolly_input_stop then dolly_input_stop() end"],
+                               capture_output=True, timeout=2)
+            except Exception:
+                _dlog.swallowed()
+        try:
+            drop_bridge_file()
         except Exception:
             _dlog.swallowed()
-    try:                                     # and its file of raw key codes (kept while instant replay follows it)
-        if not (runtime_dir() / "replay.json").exists():
-            from .logger import drop_bridge_file
-            drop_bridge_file()
-    except Exception:
-        _dlog.swallowed()
     if done:
         _dlog.get().info("desktop healed: %s", "; ".join(done))
     return done
@@ -427,8 +429,8 @@ def set_phase(phase: str, **extra):
         p.unlink(missing_ok=True)
     else:
         # unique temp file: two processes setting the phase at once can't interleave
-        fsutil.atomic_write_json(p, {"phase": phase, "since": time.time(), "pid": os.getpid(), **extra},
-                                 durable=False)
+        fsutil.atomic_write_json(p, stamp_pids({"phase": phase, "since": time.time(), "pid": os.getpid(),
+                                                **extra}), durable=False)
     _refresh()
 
 
@@ -438,7 +440,9 @@ def get_phase() -> dict:
         d = json.loads(p.read_text())
     except (OSError, ValueError):
         return {"phase": "idle"}
-    if d.get("pid") and not _alive(d["pid"]):
+    had = d.get("pid")
+    d = scrub_pids(d)
+    if had and (not d.get("pid") or not _alive(d["pid"])):
         p.unlink(missing_ok=True)
         return {"phase": "idle"}
     return d
@@ -498,6 +502,54 @@ def jobs() -> list[dict]:
         else:
             f.unlink(missing_ok=True)
     return out
+
+
+PID_KEYS = ("recorder_pid", "logger_pid", "webcam_pid", "bubble_pid", "track_pids", "pid")
+
+
+def proc_start(pid) -> int | None:
+    """When the process started (clock ticks since boot, /proc/PID/stat field 22). A PID that
+    the kernel has given to another program since has another start time."""
+    try:
+        with open(f"/proc/{int(pid)}/stat") as f:
+            return int(f.read().rsplit(")", 1)[1].split()[19])
+    except (OSError, ValueError, TypeError, IndexError):
+        return None
+
+
+def stamp_pids(st: dict) -> dict:
+    """Write next to the PIDs in a state file when each process started, so a reader can tell
+    them from unrelated programs that get the same PID later (see scrub_pids)."""
+    starts = {}
+    for k in PID_KEYS:
+        v = st.get(k)
+        for p in (v if isinstance(v, list) else [v]):
+            if isinstance(p, int) and p > 0:
+                t = proc_start(p)
+                if t is not None:
+                    starts[str(p)] = t
+    st["pid_starts"] = starts
+    return st
+
+
+def scrub_pids(st: dict | None) -> dict | None:
+    """A state file read back: a PID whose process is gone and whose number now belongs to
+    another program is dropped (None, or left out of a list), so nothing Dolly does with the
+    state ever signals that program. Files without start times are taken as they are."""
+    if not st or not isinstance(st.get("pid_starts"), dict):
+        return st
+    starts = st["pid_starts"]
+
+    def same(p) -> bool:
+        want = starts.get(str(p))
+        return want is None or proc_start(p) in (None, want)
+    for k in PID_KEYS:
+        v = st.get(k)
+        if isinstance(v, list):
+            st[k] = [p for p in v if not isinstance(p, int) or same(p)]
+        elif isinstance(v, int) and v > 0 and not same(v):
+            st[k] = None
+    return st
 
 
 def pid_alive(pid) -> bool:
@@ -593,7 +645,7 @@ def own_recorder_pids() -> set[int]:
     own = set()
     for f in (runtime_dir() / "state.json", runtime_dir() / "replay.json"):
         try:
-            p = json.loads(f.read_text()).get("recorder_pid")
+            p = (scrub_pids(json.loads(f.read_text())) or {}).get("recorder_pid")
             if p:
                 own.add(int(p))
         except (OSError, ValueError, TypeError):

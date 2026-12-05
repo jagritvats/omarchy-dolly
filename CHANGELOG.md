@@ -29,6 +29,10 @@
   keeps every entry. The editor starts one export when asked twice at once.
 - `dolly recover` and the library's export links skip recording folders that contain
   symbolic links.
+- A recording made while instant replay runs no longer switches replay's click and key
+  input off, at its start or at its end.
+- Dolly records when each process it starts began, and never signals a process ID that
+  the system has since given to another program.
 
 ## 0.9.1 (2026-11-30)
 

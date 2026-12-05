@@ -21,6 +21,7 @@ pixels.
 from __future__ import annotations
 
 import collections
+import fcntl
 import glob
 import json
 import os
@@ -50,6 +51,27 @@ def runtime_dir() -> Path:
     if os.lstat(d).st_uid != os.geteuid() or os.stat(d).st_uid != os.geteuid():
         raise PermissionError(f"{d} belongs to another account: check XDG_RUNTIME_DIR")
     return d
+
+
+BRIDGE_USERS = "bridge.users"
+
+
+def bridge_in_use() -> bool:
+    """A live logger (a take, or instant replay in the background) follows the input bridge.
+    Each holds a shared lock on BRIDGE_USERS while it does; the lock goes with its process."""
+    try:
+        fd = os.open(runtime_dir() / BRIDGE_USERS, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+    except OSError:
+        return False
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return False
+    except BlockingIOError:
+        return True
+    except OSError:
+        return False
+    finally:
+        os.close(fd)
 
 
 def drop_bridge_file() -> None:
@@ -518,13 +540,16 @@ class Logger:
     def start_lua_bridge(self) -> bool:
         rd = runtime_dir()
         inp = rd / "input.jsonl"
+        shared = bridge_in_use()            # instant replay follows the bridge already
+        self._bridge_fd = os.open(rd / BRIDGE_USERS, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_CLOEXEC, 0o600)
+        fcntl.flock(self._bridge_fd, fcntl.LOCK_SH)
         # the bridge appends every key code here: ours alone, and emptied for this take
         os.close(os.open(inp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600))
         os.chmod(inp, 0o600)
         nk = rd / "nokeys"
         if self.keys:
             nk.unlink(missing_ok=True)
-        else:
+        elif not shared:                    # never take the keys away from a logger that keeps them
             nk.write_text("1")
         lua = PLUGIN_ROOT / "hypr" / "dolly-input.lua"
         ok, out = hypr_eval(f'dofile("{lua}")')
@@ -627,8 +652,15 @@ class Logger:
                 elif d.get("type") == "key" and self.keys:
                     self.on_key(int(d["code"]) - 8, bool(d.get("down", True)))
 
-    @staticmethod
-    def stop_lua_bridge():
+    def stop_lua_bridge(self):
+        """Leave the bridge (one Hyprland-wide hook) to a logger still following it: a take
+        made while instant replay runs must not switch replay's clicks and keys off."""
+        fd = getattr(self, "_bridge_fd", None)
+        if fd is not None:
+            os.close(fd)                    # our shared lock goes with it
+            self._bridge_fd = None
+        if bridge_in_use():
+            return
         hypr_eval("if dolly_input_stop then dolly_input_stop() end")
         drop_bridge_file()
 

@@ -286,7 +286,7 @@ def test_a_bridge_file_emptied_by_another_logger_is_followed_from_its_start(brid
 def test_the_bridge_file_goes_when_the_bridge_stops():
     f = runtime_dir() / "input.jsonl"
     f.write_text('{"type":"key","code":38,"down":true}\n')
-    Logger.stop_lua_bridge()                               # hyprctl is a do-nothing shim in the tests
+    Logger.__new__(Logger).stop_lua_bridge()               # hyprctl is a do-nothing shim in the tests
     assert not f.exists()
     drop_bridge_file()                                     # and it is fine when there is none
 

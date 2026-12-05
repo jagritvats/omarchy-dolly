@@ -43,8 +43,9 @@ def state_file() -> Path:
 
 
 def replay_state() -> dict | None:
+    from .health import scrub_pids
     try:
-        st = json.loads(state_file().read_text())
+        st = scrub_pids(json.loads(state_file().read_text()))   # never a PID reused by another program
     except (OSError, ValueError):
         return None
     if _alive(st.get("recorder_pid", 0)):
@@ -121,7 +122,8 @@ def _start(a):
     st = {"recorder_pid": proc.pid, "logger_pid": logger.pid, "seconds": secs, "outdir": str(outdir),
           "work": str(work), "region": region, "scale": scale, "monitor": monitor, "fps": 60,
           "started": time.time(), "backend": backend, "cursor_baked": desktop_cursor}
-    fsutil.atomic_write_json(state_file(), st, durable=False)
+    from .health import stamp_pids
+    fsutil.atomic_write_json(state_file(), stamp_pids(st), durable=False)
     from .guards import set_replay
     set_replay(st.get("recorder_pid"))
     shell_refresh()

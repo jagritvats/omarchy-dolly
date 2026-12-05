@@ -304,8 +304,13 @@ def _update_state(pdir: Path, **changes) -> dict | None:
         if not st or st.get("dir") != str(pdir):
             return None
         st.update(changes)
-        fsutil.atomic_write_json(state_path(), st, durable=False)
+        fsutil.atomic_write_json(state_path(), health_stamp(st), durable=False)
         return st
+
+
+def health_stamp(st: dict) -> dict:
+    from .health import stamp_pids
+    return stamp_pids(st)
 
 
 def _stopping(st: dict | None) -> bool:
@@ -344,16 +349,16 @@ def new_recording_dir(root: Path, stamp: str | None = None) -> Path:
 
 def load_state_any() -> dict | None:
     """The state file even if the recorder already died (watchdog stop)."""
+    from .health import scrub_pids
     try:
-        return json.loads(state_path().read_text())
+        return scrub_pids(json.loads(state_path().read_text()))
     except (OSError, ValueError):
         return None
 
 
 def read_state() -> dict | None:
-    try:
-        st = json.loads(state_path().read_text())
-    except (OSError, ValueError):
+    st = load_state_any()          # PIDs that now belong to another program are already dropped
+    if not st:
         return None
     pid = st.get("recorder_pid")
     if not pid or not _alive(pid):
@@ -970,7 +975,7 @@ def _start_capture(a, t_invoke: float, ui: ExitStack):
           "region": region, "paused_total": 0.0, "paused_at": None, "dnd_prev": dnd_prev, "muted": False,
           "preroll": bool(n_count), "awake": awake}
     with _state_lock():
-        fsutil.atomic_write_json(state_path(), st, durable=False)
+        fsutil.atomic_write_json(state_path(), health.stamp_pids(st), durable=False)
     health.watch_recorder(proc.pid)          # if the recorder (or Dolly) is killed, the desktop is still put back
     if n_count:
         def close_preview():
@@ -1094,9 +1099,8 @@ def _recover_stale():
     if not state_path().exists():
         return
     with _state_lock():
-        try:
-            st = json.loads(state_path().read_text())
-        except (OSError, ValueError):
+        st = load_state_any()
+        if not st:
             return
         if (st.get("recorder_pid") and _alive(st["recorder_pid"])) or _stopping(st):
             return                                    # still recording, or being stopped right now
